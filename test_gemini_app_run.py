@@ -1393,9 +1393,23 @@ function run(argv) {
         self.assertIn("func findStopButton(", code_only, "ax_helper.swift 需提供内容区限定版 findStopButton")
         self.assertIn("func findSendButton(", code_only, "ax_helper.swift 需提供内容区限定版 findSendButton")
         self.assertIn("func isPasswordRequired(", code_only, "ax_helper.swift 需区分真密码锁屏与免密宽限期")
-        self.assertIn("func wakeDisplayAndDismissGraceLockIfSafe(", code_only, "ax_helper.swift 需提供免密宽限期安全唤醒")
+        self.assertIn("func wakeDisplayAndDismissGraceLockDetailed(", code_only, "ax_helper.swift 需提供免密宽限期安全唤醒（方案 v4 统一详版入口）")
+        self.assertIn("func acquireMainWindow(", code_only, "ax_helper.swift 需通过统一门控 acquireMainWindow 收口全部主窗口获取")
+        self.assertIn("func shouldAllowOpenNewChatFallback(", code_only, "ax_helper.swift 需在 open -g 回退前强制二次锁屏校验")
+        self.assertIn("func createMainWindowWithTOCTOUGuard<", code_only, "ax_helper.swift 需隔离并守卫 open -g 建窗回退（防 TOCTOU 击穿锁屏红线）")
+        self.assertIn("isPasswordRequiredFailSafe", code_only, "ax_helper.swift 需执行无条件三态 Fail-Safe 拦截")
         self.assertIn("func readScreenLockSleepSnapshot(", code_only, "ax_helper.swift 需通过原子快照消除锁屏状态双次读取撕裂")
         self.assertIn("func runSafeWakeLoop", code_only, "ax_helper.swift 需提供带过渡期防抖与真锁屏零延迟中止的唤醒状态机")
+        self.assertIn("func enforcePreLaunchLockGateOrExit(", code_only, "ax_helper.swift 需提供冷启动前置锁屏/纯盒盖公共门控")
+        for subcmd_name in ("prepare-pool-slot", "dispatch"):
+            m_cmd = re.search(rf'if cmd == "{subcmd_name}"\s*\{{(.*?)\n\}}', code_only, re.DOTALL)
+            self.assertIsNotNone(m_cmd, f"未找到 {subcmd_name} 子命令块")
+            cmd_body = m_cmd.group(1)
+            gate_pos = cmd_body.find("enforcePreLaunchLockGateOrExit()")
+            ensure_pos = cmd_body.find("ensureGeminiRunning()")
+            self.assertGreaterEqual(gate_pos, 0, f"{subcmd_name} 必须调用 enforcePreLaunchLockGateOrExit()")
+            self.assertGreaterEqual(ensure_pos, 0, f"{subcmd_name} 必须调用 ensureGeminiRunning()")
+            self.assertLess(gate_pos, ensure_pos, f"{subcmd_name} 必须在 ensureGeminiRunning() 之前调用 enforcePreLaunchLockGateOrExit()")
 
         # 校验顶层常量旁带 依据: / 实测: / 未验证: 标注
         const_lines = [
@@ -2975,9 +2989,9 @@ function run(argv) {
         # 4) 连续 2 次 dispatch 超时 -> 命中（1 次不命中）
         mod.save_app_health_state({"last_restart_ts": time.time()})
         time.sleep(0.01)
-        mod.record_helper_metric("dispatch", 150.0, ok=False, timeout=True, code=13)
+        mod.record_helper_metric("dispatch", 150.0, ok=False, timeout=True, code=13, last_ax_phase="scroll_find_conv")
         self.assertFalse(mod.evaluate_app_slow()[0])
-        mod.record_helper_metric("dispatch", 150.0, ok=False, timeout=True, code=13)
+        mod.record_helper_metric("dispatch", 150.0, ok=False, timeout=True, code=13, last_ax_phase="scroll_find_conv")
         slow_dp, reason_dp, details_dp = mod.evaluate_app_slow()
         self.assertTrue(slow_dp)
         self.assertIn("dispatch 超时", reason_dp)
@@ -3911,7 +3925,7 @@ function run(argv) {
         self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 0)
         self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 0)
 
-        # 2) 入口瞬态 nil（lock_ui_showing=None / screen_locked_time=None）-> 入口仍严格 fail-safe 零唤醒
+        # 2) 入口瞬态 nil（lock_ui_showing=None / screen_locked_time=None）-> 入口仍严格 fail-safe 零唤醒（细化为 lock_signal_indeterminate）
         for bad_entry in (
             {"screen_locked": True, "display_asleep": True, "lock_ui_showing": None, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
             {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0},
@@ -3919,8 +3933,9 @@ function run(argv) {
         ):
             rc, d = run_wake([bad_entry])
             self.assertEqual(rc, 11, d)
-            self.assertEqual(d.get("window_unavailable_reason"), "password_locked", d)
+            self.assertEqual(d.get("window_unavailable_reason"), "lock_signal_indeterminate", d)
             self.assertIs(d.get("password_required"), True, d)
+            self.assertIs(d.get("lock_signal_indeterminate"), True, d)
             self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 0, d)
             self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 0, d)
 
@@ -3937,15 +3952,19 @@ function run(argv) {
         self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 1)
         self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 0)
 
-        # 4) 免密屏保唤醒过渡期：isScreenLockUIShowing 单帧返回 nil 后解盾 -> 成功拿窗
+        # 4) 方案 v4：isScreenLockUIShowing 返回 nil（非仅宽限时间戳瞬态缺失）须零延迟按 fail-safe 中止唤醒并释放保活，绝不放行
         rc, d = run_wake([
             {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0},
             {"screen_locked": True, "display_asleep": False, "lock_ui_showing": None, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 0.15},
             {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 0.30},
         ])
-        self.assertEqual(rc, 0, d)
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_aborted_indeterminate", d)
+        self.assertIs(d.get("password_required"), True, d)
+        self.assertIs(d.get("lock_signal_indeterminate"), True, d)
         self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 1)
         self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 1)
+        self.assertEqual(d["step_timings_ms"]["abort_release_count"], 1)
 
         # 5) 唤醒中途出现明确真密码锁屏（lock_ui_showing=True 或 keybag=1）-> 零防抖当帧立即中止，且不消费后续已解盾帧
         rc, d = run_wake([
@@ -4110,7 +4129,8 @@ function run(argv) {
         self.assertEqual(rc, 11, d)
         self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_display_asleep", d)
         self.assertIs(d.get("display_asleep"), True)
-        self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 1)
+        # 方案 v4：t >= 3.5s 仍息屏且非真锁密时触发第 2 次慢握手 caffeinate -u 唤醒（总计精确 2 次）
+        self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 2)
 
         # 2) displayAsleep=True + has_window=True -> 仅在 display_asleep 翻转 False 后才返回 wake_ok
         rc, d = run_wake([
@@ -4136,7 +4156,7 @@ function run(argv) {
         self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 1)
         self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 2)
 
-        # 4) 持续屏保护盾态下 stopSaver 受上限 3 次约束；indeterminate 防抖帧绝不调用 stopSaver 且中止时回调释放保活
+        # 4) 持续屏保护盾态下 stopSaver 受上限 5 次约束（方案 v4 由 3 升至 5）；indeterminate 防抖帧绝不调用 stopSaver 且中止时回调释放保活
         rc, d = run_wake([
             {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0},
             {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 0.90},
@@ -4146,7 +4166,7 @@ function run(argv) {
         ])
         self.assertEqual(rc, 11, d)
         self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_screen_locked", d)
-        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 3)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 5)
 
         rc, d = run_wake([
             {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0},
@@ -4267,36 +4287,37 @@ function run(argv) {
         self.assertIn("func acquireDisplaySleepAssertionIfNeeded()", src)
         self.assertIn("func releaseDisplaySleepAssertion()", src)
 
-        for fn_sig in (
-            "func getMainWindowWithSafeWakeDetailed(_ axApp: AXUIElement) -> WakeLoopOutcome<AXUIElement> {",
-            "func ensureMainWindowDetailed(_ axApp: AXUIElement, app: NSRunningApplication) -> WakeLoopOutcome<AXUIElement> {",
-        ):
-            start = src.index(fn_sig)
-            body = src[start:start + 2600]
-            snap_pos = body.index("let entrySnap = readScreenLockSleepSnapshot()")
-            fail_safe_pos = body.index("if entrySnap.isPasswordRequiredFailSafe {")
-            get_mw_pos = body.index("getMainWindow(axApp)")
-            acq_pos = body.index("acquireDisplaySleepAssertionIfNeeded()")
-            self.assertLess(snap_pos, fail_safe_pos, fn_sig)
-            self.assertLess(fail_safe_pos, get_mw_pos, fn_sig)
-            self.assertLess(fail_safe_pos, acq_pos, fn_sig)
+        # 统一门控 acquireMainWindow：入口锁检 -> fail-safe -> probeMainWindowOrTripCircuit(含 getMainWindow)/保活断言
+        gate_start = src.index("func acquireMainWindow(")
+        gate_body = src[gate_start:gate_start + 3200]
+        snap_pos = gate_body.index("var entrySnap = readScreenLockSleepSnapshot(")
+        fail_safe_pos = gate_body.index("if entrySnap.isPasswordRequiredFailSafe {")
+        get_mw_pos = gate_body.index("probeMainWindowOrTripCircuit(axApp)")
+        acq_pos = gate_body.index("acquireDisplaySleepAssertionIfNeeded()")
+        self.assertLess(snap_pos, fail_safe_pos, "acquireMainWindow 须先读取快照再做 fail-safe 判定")
+        self.assertLess(fail_safe_pos, get_mw_pos, "acquireMainWindow 须先 fail-safe 再取主窗口")
+        self.assertLess(fail_safe_pos, acq_pos, "acquireMainWindow 须先 fail-safe 再申请防息屏断言")
+        probe_start = src.index("func probeMainWindowOrTripCircuit(")
+        probe_body = src[probe_start:probe_start + 400]
+        self.assertIn("getMainWindow(axApp)", probe_body)
 
-        # 2) P1-4: 建窗前二次守卫严禁再用旧 wakeFailure ?? 覆盖 preCreateSnap
-        pre_guard_start = src.index("let preCreateSnap = readScreenLockSleepSnapshot()")
-        pre_guard_block = src[pre_guard_start:pre_guard_start + 800]
+        # 2) P1-4 / P0-3: 建窗前二次守卫严禁用旧 wakeFailure ?? 覆盖 preCreateSnap，且回退 open -g 须走 TOCTOU 守卫
+        pre_guard_start = src.index("let preCreateSnap = readScreenLockSleepSnapshot(")
+        pre_guard_block = src[pre_guard_start:pre_guard_start + 1200]
         self.assertNotIn("wakeFailure ??", pre_guard_block)
+        self.assertIn("shouldAllowOpenNewChatFallback(snapshot: preCreateSnap)", pre_guard_block)
+        self.assertIn("createMainWindowWithTOCTOUGuard(", pre_guard_block)
+        self.assertIn("readPreOpenSnapshot:", pre_guard_block)
 
-        # 3) P0-2: continue-conv / stop-conv / rename-conv 遇到 getMainWindowWithSafeWakeDetailed 失败须在 ensureSidebarVisible 之前早退
+        # 3) P0-2: continue-conv / stop-conv / rename-conv 均须在 ensureSidebarVisible 之前过统一门控并返回 code 11 + applyLockDiag
         for cmd_marker in ('if cmd == "continue-conv" {', 'if cmd == "stop-conv" || cmd == "click-stop" {', 'if cmd == "rename-conv" {'):
             start = src.index(cmd_marker)
-            block = src[start:start + 3000]
-            wake_pos = block.index("switch getMainWindowWithSafeWakeDetailed(axApp)")
+            block = src[start:start + 3200]
+            gate_pos = block.index("acquireMainWindow(axApp, app: app, mode: .writeNoCreate,")
             sidebar_pos = block.index("guard ensureSidebarVisible(axApp)")
-            between = block[wake_pos:sidebar_pos]
-            self.assertIn("case .failed(let failure):", between, cmd_marker)
-            self.assertIn("emitAndExit(JSONResult(", between, cmd_marker)
+            between = block[gate_pos:sidebar_pos]
             self.assertIn("code: 11,", between, cmd_marker)
-            self.assertIn("window_unavailable_reason: failure.reason.rawValue", between, cmd_marker)
+            self.assertIn("applyLockDiag(to: &res, failure: failure)", between, cmd_marker)
 
         # 4) P1-1: dispatch 两个分支均须向 inputAndSendPromptBackground 透传 skipPostWait
         disp_start = src.index('if cmd == "dispatch" {')
@@ -4307,15 +4328,28 @@ function run(argv) {
         for ln in send_lines:
             self.assertIn("skipPostWait: skipPostWait", ln, send_lines)
 
-        # 5) P1-5: dump 使用 ensureMainWindowDetailed；conv-status 附带 screen_locked/display_asleep 诊断
+        # 5) P1-5: dump 按 .readOnly 使用 acquireMainWindow（不自动建窗），且 dumpAXTree 首部短路与 dump 遍历后熔断分流防误 exit(0)；
+        # conv-status 先锁检再判 app 运行态并附 applyLockDiag/conv_scan_skipped
+        dump_fn_start = src.index("func dumpAXTree(")
+        dump_fn_end = src.index("\n}\n", dump_fn_start)
+        dump_fn_block = src[dump_fn_start:dump_fn_end]
+        self.assertIn("if gAXCircuitBroken { return }", dump_fn_block[:200])
         dump_start = src.index('if cmd == "dump" {')
-        dump_block = src[dump_start:dump_start + 900]
-        self.assertIn("ensureMainWindowDetailed(axApp, app: app)", dump_block)
+        dump_end = src.index('if cmd == "connect-folder" {', dump_start)
+        dump_block = src[dump_start:dump_end]
+        self.assertIn("acquireMainWindow(axApp, app: app, mode: .readOnly,", dump_block)
+        idx_call = dump_block.index("dumpAXTree(mw")
+        idx_cb = dump_block.index("if gAXCircuitBroken", idx_call)
+        idx_exit0 = dump_block.index("exit(0)", idx_cb)
+        self.assertLess(idx_call, idx_cb)
+        self.assertLess(idx_cb, idx_exit0)
         cs_start = src.index('if cmd == "conv-status" {')
         cs_end = src.index('if cmd == "continue-conv" {', cs_start)
         cs_block = src[cs_start:cs_end]
-        self.assertIn("screen_locked: failure.snapshot.screenLocked", cs_block)
-        self.assertIn("display_asleep: failure.snapshot.displayAsleep", cs_block)
+        self.assertIn("readScreenLockSleepSnapshot(", cs_block)
+        self.assertIn("evaluateConvStatusPreGate(", cs_block)
+        self.assertIn("conv_scan_skipped: true", cs_block)
+        self.assertIn("applyLockDiag(to: &res, failure: failure)", cs_block)
 
 
 if __name__ == "__main__":

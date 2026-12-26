@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import ctypes.util
 import datetime
 import fcntl
 import itertools
@@ -51,6 +53,7 @@ LOCK_HOLD_LOG_FILE = STATE_DIR / "lock_hold.jsonl"
 HELPER_METRICS_FILE = STATE_DIR / "helper_metrics.jsonl"
 APP_HEALTH_STATE_FILE = STATE_DIR / "app_health.json"
 POOL_FILE = STATE_DIR / "conv_pool.json"
+POOL_LOCK_FILE = STATE_DIR / "pool.lock"
 
 
 def _default_parent_roots() -> list[str]:
@@ -125,8 +128,84 @@ AX_LOCK_DIAG_FIELDS = (
     "keybag_lock_state",
     "grace_remaining_sec",
     "screen_saver_running",
+    "saver_probe_mode",
+    "lock_signal_indeterminate",
+    "conv_scan_skipped",
+    "skipped_reason",
+    "ax_ipc_degraded",
     "window_unavailable_reason",
 )
+
+# 归属可恢复宿主屏幕/窗口/锁状态不可用的 reason 集合（绝非会话损坏 18）
+LOCK_OR_SLEEP_REASONS = frozenset({
+    "password_locked",
+    "lock_signal_indeterminate",
+    "screen_locked_no_wake",
+    "display_asleep_no_wake",
+    "display_asleep_clamshell",
+    "no_main_window",
+    "app_not_running",
+    "wake_aborted_password_locked",
+    "wake_aborted_indeterminate",
+    "wake_timeout_screen_locked",
+    "wake_timeout_display_asleep",
+    "wake_timeout_no_window",
+    "wake_timeout_late_screensaver",
+})
+
+# 属于锁检/唤醒/尚未进入 AX 扫描阶段的超时阶段名，不得计入 App AX 卡死自动重启计数器
+NON_APP_TIMEOUT_PHASES = frozenset({
+    "",
+    "init",
+    "gate_enter",
+    "lock_snapshot",
+    "wake_spawn_1",
+    "wake_poll",
+    "wake_spawn_2",
+})
+
+
+def _is_cold_start_allowed(resp: dict | None) -> bool:
+    """判定响应是否为「解锁态下 Gemini.app 未运行」，仅允许派发预检短路放行冷启动。"""
+    return (
+        isinstance(resp, dict)
+        and resp.get("gemini_running") is False
+        and resp.get("window_unavailable_reason") == "app_not_running"
+        and not resp.get("password_required")
+        and not resp.get("lock_signal_indeterminate")
+    )
+
+
+def is_screen_or_window_unavailable(
+    resp: dict | None,
+    code: int = 0,
+    *,
+    allow_cold_start: bool = False,
+) -> tuple[bool, str]:
+    """统一判定 helper 返回是否属于可恢复的宿主屏幕/锁屏/窗口不可用态。
+
+    - allow_cold_start=True 仅用于派发预检（filter_preferred_convs_live / precheck-conv-status）：
+      命中解锁态 app_not_running 时返回 (False, "")，让派发链路首拍短路进入冷启动 dispatch。
+    - 其余消费点（check_conv_health_locked / steer_conv_locked / wait_prepared_slot_idle）保持 False，
+      将 app_not_running / code==11 统一按宿主暂不可用处理，避免误杀会话为 18。
+    """
+    data = resp if isinstance(resp, dict) else {}
+    if (allow_cold_start and _is_cold_start_allowed(data)) or _is_true_app_ax_timeout(data):
+        return False, ""
+    reason = str(data.get("window_unavailable_reason") or "")
+    if code == 11:
+        return True, reason or "screen_or_window_unavailable"
+    if data.get("conv_scan_skipped") is True:
+        return True, reason or "conv_scan_skipped"
+    if reason in LOCK_OR_SLEEP_REASONS:
+        return True, reason
+    if data.get("password_required") is True:
+        return True, reason or "password_locked"
+    if data.get("screen_locked") is True:
+        return True, reason or "screen_locked"
+    if data.get("display_asleep") is True:
+        return True, reason or "display_asleep"
+    return False, ""
 
 
 def extract_ax_lock_diagnostics(resp: dict | None) -> dict:
@@ -165,6 +244,8 @@ ALIVE_FILENAME = ".alive"
 EXIT_CODE_CONV_UNHEALTHY = 18
 # 依据: App 已确认失联有独立退出码，沿用现有 18 后的空位。
 EXIT_CODE_CONV_LOST = 19
+# 依据: 避开已被占用的 15~19（15 为编译/执行异常且 MCP 遇 15 硬停），新增首个空闲码供 rename-conv 隐藏/最小化跳过使用
+EXIT_CODE_ACTION_SKIPPED_WINDOW_STATE = 20
 # 依据: 外层 TERM 到 KILL 留 10 秒，给 AX 停止 6 秒并为归档留余量。
 STOP_HELPER_TIMEOUT_SEC = 6
 # 依据: 任务书约定最近 10 分钟(600 秒)内有心跳 .alive 更新或结果文件变大即判仍在产出
@@ -183,10 +264,28 @@ EXTEND_STEP_SEC = 1800.0
 MAX_TIMEOUT_MULTIPLIER = 3.0
 # 依据: 允许单元测试调低延时步长与活跃窗口阈值，防止 0 或负数误触发
 MIN_EXTEND_TEST_SEC = 0.05
-# 依据: 单次 gemini-ax-helper 调用上限,防止 AX 卡死长期占锁;12-11 20:1x 实测 App 侧栏约 300 会话时 dump 7.8s、conv-status 25s,60s 派发大批超时 → 放到 150s
-HELPER_CALL_TIMEOUT_SEC = 150.0
-# 依据: 12-11 20:1x 实测 conv-status 单次 25s(侧栏约 300 会话),20s 上限让轮询件查不到会话、10 分钟后误记 lost → 放到 60s
-HELPER_CONV_STATUS_TIMEOUT_SEC = 60.0
+# 依据: 方案 v4 分层超时：配合 SystemWide 超时与 3 次 -25205 熔断，dispatch/continue-conv 收敛至 60s（涵盖 10s 慢唤醒）
+HELPER_CALL_TIMEOUT_SEC = 60.0
+# 依据: 方案 v4 分层超时：10s 慢唤醒 + 22s 300 会话侧栏滚动峰值 + 3s 裕量，真卡死靠 1.5s×3 熔断早退
+HELPER_CONV_STATUS_TIMEOUT_SEC = 35.0
+# 依据: 无副作用备份卡片巡检硬上限 4.0s，且支持高优票据 50ms 抢占强杀让锁
+HELPER_DISMISS_BACKUP_TIMEOUT_SEC = 4.0
+# 依据: Popen 轮询及高优抢占检查周期 50ms
+HELPER_PREEMPT_POLL_SEC = 0.05
+# 依据: Popen 两阶段强杀：先发 SIGTERM 给 0.5s 宽限期让 ax_helper 释放 IOPMAssertion，超时再 SIGKILL
+HELPER_KILL_GRACE_SEC = 0.5
+# 依据: 方案 C 保活与熄屏防抖：近 180s 有进展保持 --no-wake；无进展时每 180s 最多允许 1 次唤醒探测
+POLL_NO_WAKE_PROGRESS_SEC = 180.0
+POLL_WAKE_PROBE_COOLDOWN_SEC = 180.0
+# 依据: 仅 GEMINI_APP_KEEP_DISPLAY_AWAKE=1 时挂 -d，每 2s 用 ctypes 轻量读 CGSession 检查锁屏并撤销
+KEEP_DISPLAY_LOCK_SLICE_SEC = 2.0
+# 依据: 自动重启 dump 遇到解锁态 no_main_window 时，等满 2.0s 复查仍无窗再触发 1 次后台 open -g
+RESTART_NO_MAIN_WINDOW_WAIT_SEC = 2.0
+# 依据: 有效扫描帧防抖最小命中次数（19 失联需 >=3 帧；17 需要注意需 >=2 帧）
+CONFIRMED_NOT_FOUND_MIN_HITS = 3
+NEEDS_ATTENTION_MIN_HITS = 2
+# 依据: pool.lock 等锁超过 50ms 记入 lock_hold.jsonl 以便观测异常持锁
+POOL_LOCK_WAIT_WARN_SEC = 0.05
 # 依据: 允许单元测试调低单次 helper 调用超时阈值，防止 0 或负数误触发
 MIN_HELPER_CALL_TIMEOUT_SEC = 0.2
 # 派发阶段整体上限 8 分钟(480 秒)，超时仍未拿到 conv_id 即放锁退 13
@@ -195,10 +294,12 @@ DISPATCH_TIMEOUT_SEC = 480.0
 MIN_DISPATCH_TIMEOUT_SEC = 0.2
 # 依据: 非阻塞轮询 dispatch.lock 的重试间隔 0.1 秒，兼顾快速拿锁与低 CPU 占用
 LOCK_POLL_INTERVAL_SEC = 0.1
-# 依据: 12-11 FDE 报急 34 并发下轮询/停对话饿死；0 级高优专供 conv-status/stop-conv/dismiss-backup/release-lease 短动作插队
+# 依据: 12-11 FDE 报急 34 并发下轮询/停对话饿死；0 级高优专供 conv-status/stop-conv 短动作插队（release-lease 已拆独立 pool.lock）
 LOCK_PRIORITY_HIGH = 0
 # 依据: 12-11 FDE 报急 34 并发下长动作排队；1 级低优用于 dispatch/continue-conv/steer-conv/conv-health 等，同级严格 FCFS
 LOCK_PRIORITY_LOW = 1
+# 依据: dismiss-backup-prompt 降级为最低优先级 2，配合 0_/1_/2_ 单数字字典序兼容并支持高优抢占强杀
+LOCK_PRIORITY_BACKGROUND = 2
 # 依据: 排队票据轮询间隔 50ms，比原 0.2s 更快抢到释放空档且单进程 CPU < 0.1%
 LOCK_QUEUE_POLL_SEC = 0.05
 # 依据: 票据文件写入后留 0.5s 宽限再判死票，避免跨进程创建瞬间被误删
@@ -215,6 +316,10 @@ MIN_IDLE_CONVS_PER_MOUNT = 1
 HELPER_METRICS_MAX_LINES = 200
 # 依据: 超过 200 条时截断保留最新 100 条，避免每次写入都重写文件
 HELPER_METRICS_KEEP_LINES = 100
+# 依据: 节流全量读盘裁剪（每 20 次写入或文件超过 HELPER_METRICS_TRIM_BYTES 时才读取校验）
+HELPER_METRICS_TRIM_EVERY = 20
+HELPER_METRICS_TRIM_BYTES = HELPER_METRICS_MAX_LINES * 400
+_METRICS_WRITES_UNTIL_CHECK = HELPER_METRICS_TRIM_EVERY
 # 依据: 取最近 5 次 conv-status 耗时求中位数，既过滤单次偶发抖动又能及时发现 App 变慢
 SLOW_CONV_STATUS_WINDOW = 5
 # 依据: 12-11 20:35 重启后实测 conv-status 正常约 3.1s，28h 卡顿期实测 25s；取 15.0s（正常约 5 倍、卡顿 60%）作为中位数慢阈值
@@ -261,6 +366,7 @@ MODEL_TIER_HEAVY_MARKERS = ("[重]", "[方案]")
 # 17  - 对话停在「需要注意」(等人确认)持续超过阈值，自动失败交回
 # 18  - 追问目标会话不健康（找不到/在跑/已被占用），提示改用新派
 # 19  - 对话在侧栏持续找不到，且任务文件无动静
+# 20  - rename-conv 因窗口隐藏或最小化预期跳过（非错误）
 # 124 - 等待 result.md 末行 DONE 超时
 # 130 - 用户中断 (SIGINT/SIGTERM)
 
@@ -376,6 +482,29 @@ def get_helper_conv_status_timeout_sec() -> float:
     return HELPER_CONV_STATUS_TIMEOUT_SEC
 
 
+def get_helper_dismiss_backup_timeout_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_DISMISS_BACKUP_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            return max(MIN_HELPER_CALL_TIMEOUT_SEC, float(raw))
+        except ValueError:
+            pass
+    return HELPER_DISMISS_BACKUP_TIMEOUT_SEC
+
+
+def get_helper_default_timeout_sec(subcmd: str) -> float:
+    """按子命令映射默认硬超时，覆盖未显式传 timeout_sec 的直调点。"""
+    if subcmd == "conv-status":
+        return get_helper_conv_status_timeout_sec()
+    if subcmd in ("stop-conv", "click-stop"):
+        return float(STOP_HELPER_TIMEOUT_SEC)
+    if subcmd == "rename-conv":
+        return float(RENAME_HELPER_TIMEOUT_SEC)
+    if subcmd == "dismiss-backup-prompt":
+        return get_helper_dismiss_backup_timeout_sec()
+    return get_helper_call_timeout_sec()
+
+
 def get_dispatch_timeout_sec() -> float:
     raw = os.environ.get("GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC", "").strip()
     if raw:
@@ -397,7 +526,14 @@ def get_max_idle_convs_per_mount() -> int:
 
 
 _TICKET_SEQ = itertools.count(1)
-_HELD_LOCK_DEPTH = 0
+_POOL_TMP_SEQ = itertools.count(1)
+_PHASE_SEQ = itertools.count(1)
+# 按锁名独立维护重入深度，防止 dispatch.lock 与 pool.lock 并存时误判重入或信号处理器自死锁
+_LOCK_DEPTH = {"dispatch": 0, "pool": 0}
+# 信号处理器在检测到 _LOCK_DEPTH["pool"] > 0 时仅入队，由外层 mutate_pool_locked finally 循环刷盘
+_DEFERRED_RELEASES: list[tuple[str, int, bool | None, str]] = []
+# 内部哨兵：mutate_pool_locked 回调返回此值时跳过落盘（如只读 reaper 发现无脏改动）
+_POOL_NO_SAVE = object()
 
 
 def get_lock_busy_alert_sec() -> float:
@@ -484,8 +620,22 @@ def is_auto_restart_enabled() -> bool:
     return True
 
 
-def record_helper_metric(subcmd: str, duration_sec: float, ok: bool, timeout: bool, code: int) -> None:
-    """将 conv-status / dispatch 的调用耗时追加记入滚动文件 helper_metrics.jsonl。"""
+def record_helper_metric(
+    subcmd: str,
+    duration_sec: float,
+    ok: bool,
+    timeout: bool,
+    code: int,
+    *,
+    gate_ms: float | None = None,
+    wake_ms: float | None = None,
+    ax_scan_ms: float | None = None,
+    conv_scan_skipped: bool = False,
+    last_ax_phase: str = "",
+    last_ax_timeout_count: int = 0,
+    lock_diag: dict | None = None,
+) -> None:
+    """将 conv-status / dispatch 的调用耗时与拆列指标追加记入滚动文件 helper_metrics.jsonl。"""
     if subcmd not in ("conv-status", "dispatch"):
         return
     try:
@@ -497,15 +647,37 @@ def record_helper_metric(subcmd: str, duration_sec: float, ok: bool, timeout: bo
             "ok": bool(ok),
             "timeout": bool(timeout),
             "code": int(code),
+            "gate_ms": round(max(0.0, float(gate_ms)), 3) if gate_ms is not None else 0.0,
+            "wake_ms": round(max(0.0, float(wake_ms)), 3) if wake_ms is not None else 0.0,
+            "ax_scan_ms": round(max(0.0, float(ax_scan_ms)), 3) if ax_scan_ms is not None else None,
+            "conv_scan_skipped": bool(conv_scan_skipped),
+            "last_ax_phase": str(last_ax_phase or ""),
+            "last_ax_timeout_count": int(last_ax_timeout_count or 0),
+            "lock_diag": dict(lock_diag or {}),
         }
         with open(HELPER_METRICS_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        lines = HELPER_METRICS_FILE.read_text(encoding="utf-8").splitlines()
-        if len(lines) > HELPER_METRICS_MAX_LINES:
-            kept = "\n".join(lines[-HELPER_METRICS_KEEP_LINES:]) + "\n"
-            tmp = HELPER_METRICS_FILE.with_suffix(".tmp")
-            tmp.write_text(kept, encoding="utf-8")
-            tmp.replace(HELPER_METRICS_FILE)
+        global _METRICS_WRITES_UNTIL_CHECK
+        _METRICS_WRITES_UNTIL_CHECK -= 1
+        try:
+            cur_size = HELPER_METRICS_FILE.stat().st_size
+        except OSError:
+            cur_size = 0
+        if _METRICS_WRITES_UNTIL_CHECK <= 0 or cur_size >= HELPER_METRICS_TRIM_BYTES:
+            lines = HELPER_METRICS_FILE.read_text(encoding="utf-8").splitlines()
+            if len(lines) > HELPER_METRICS_MAX_LINES:
+                kept = "\n".join(lines[-HELPER_METRICS_KEEP_LINES:]) + "\n"
+                tmp = HELPER_METRICS_FILE.with_name(f"{HELPER_METRICS_FILE.name}.{os.getpid()}.{next(_POOL_TMP_SEQ)}.tmp")
+                try:
+                    tmp.write_text(kept, encoding="utf-8")
+                    os.replace(tmp, HELPER_METRICS_FILE)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                _METRICS_WRITES_UNTIL_CHECK = HELPER_METRICS_TRIM_EVERY
+            else:
+                # 未超限时按距上限余量与节流步长取小值，兼顾零无谓读盘与及时截断
+                _METRICS_WRITES_UNTIL_CHECK = max(1, min(HELPER_METRICS_TRIM_EVERY, HELPER_METRICS_MAX_LINES + 1 - len(lines)))
     except OSError:
         pass
 
@@ -549,11 +721,50 @@ def load_app_health_state() -> dict:
 def save_app_health_state(state: dict) -> None:
     try:
         APP_HEALTH_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = APP_HEALTH_STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(APP_HEALTH_STATE_FILE)
+        tmp = APP_HEALTH_STATE_FILE.with_name(f"{APP_HEALTH_STATE_FILE.name}.{os.getpid()}.{next(_POOL_TMP_SEQ)}.tmp")
+        try:
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, APP_HEALTH_STATE_FILE)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     except OSError:
         pass
+
+
+def _is_true_app_ax_timeout(m: dict) -> bool:
+    """仅当超时或 AX IPC 熔断退化非屏幕/锁屏/唤醒阶段导致时，才计入 App AX 卡死自动重启连击计数。"""
+    if not isinstance(m, dict):
+        return False
+    lock_diag = m.get("lock_diag") if isinstance(m.get("lock_diag"), dict) else {}
+    is_timeout = bool(m.get("timeout"))
+    is_degraded = (m.get("ax_ipc_degraded") is True) or (lock_diag.get("ax_ipc_degraded") is True)
+    if not is_timeout and not is_degraded:
+        return False
+    for flag in ("password_required", "screen_locked", "display_asleep", "lock_signal_indeterminate"):
+        if lock_diag.get(flag) is True or m.get(flag) is True:
+            return False
+    reason = str(lock_diag.get("window_unavailable_reason") or m.get("window_unavailable_reason") or "")
+    if reason in (
+        "password_locked",
+        "screen_locked",
+        "display_asleep",
+        "lock_signal_indeterminate",
+        "display_asleep_clamshell",
+        "screen_locked_no_wake",
+        "display_asleep_no_wake",
+        "wake_aborted_password_locked",
+        "wake_aborted_indeterminate",
+        "wake_timeout_screen_locked",
+        "wake_timeout_display_asleep",
+        "wake_timeout_late_screensaver",
+        "app_not_running",
+    ):
+        return False
+    phase = str(m.get("last_ax_phase") or "")
+    if phase in NON_APP_TIMEOUT_PHASES or phase.startswith("wake_"):
+        return False
+    return True
 
 
 def evaluate_app_slow(
@@ -563,19 +774,28 @@ def evaluate_app_slow(
 ) -> tuple[bool, str, dict]:
     """根据最近 helper 调用耗时判定 Gemini App 是否变慢。
     判据：
-    1) 最近 SLOW_CONV_STATUS_WINDOW(5) 次 conv-status 耗时中位数 > SLOW_CONV_STATUS_MEDIAN_SEC(15.0s)
-    2) 连续 SLOW_DISPATCH_TIMEOUT_STREAK(2) 次 dispatch 超时
+    1) 最近 SLOW_CONV_STATUS_WINDOW(5) 次有效 conv-status 净扫描耗时（剔除跳过样本并扣除 wake_ms；非锁屏 AX 超时/熔断样本按上限 35s 计入）中位数 > SLOW_CONV_STATUS_MEDIAN_SEC(15.0s)
+    2) 连续 SLOW_DISPATCH_TIMEOUT_STREAK(2) 次真实 App AX dispatch 超时或熔断退化（排除锁屏/熄屏/唤醒阶段超时）
     """
     if metrics is None:
         if since_ts is None:
             since_ts = float(load_app_health_state().get("last_restart_ts") or 0.0)
         metrics = load_helper_metrics(since_ts=since_ts)
 
-    cs_samples = [
-        float(m.get("duration_sec") or 0.0)
-        for m in metrics
-        if m.get("subcmd") == "conv-status"
-    ]
+    cs_samples: list[float] = []
+    for m in metrics:
+        if m.get("subcmd") != "conv-status":
+            continue
+        if _is_true_app_ax_timeout(m):
+            cs_samples.append(HELPER_CONV_STATUS_TIMEOUT_SEC)
+            continue
+        if bool(m.get("conv_scan_skipped")) or int(m.get("code") or 0) == 11:
+            continue
+        if m.get("ax_scan_ms") is not None:
+            cs_samples.append(max(0.0, float(m.get("ax_scan_ms") or 0.0) / 1000.0))
+        else:
+            wake_sec = max(0.0, float(m.get("wake_ms") or 0.0) / 1000.0)
+            cs_samples.append(max(0.0, float(m.get("duration_sec") or 0.0) - wake_sec))
     recent_cs = cs_samples[-SLOW_CONV_STATUS_WINDOW:]
     cs_median = statistics.median(recent_cs) if recent_cs else 0.0
 
@@ -592,7 +812,7 @@ def evaluate_app_slow(
 
     dp_samples = [m for m in metrics if m.get("subcmd") == "dispatch"]
     recent_dp = dp_samples[-SLOW_DISPATCH_TIMEOUT_STREAK:]
-    if len(recent_dp) >= SLOW_DISPATCH_TIMEOUT_STREAK and all(bool(m.get("timeout")) for m in recent_dp):
+    if len(recent_dp) >= SLOW_DISPATCH_TIMEOUT_STREAK and all(_is_true_app_ax_timeout(m) for m in recent_dp):
         return (
             True,
             f"连续 {len(recent_dp)} 次 dispatch 超时",
@@ -706,11 +926,55 @@ def has_busy_pool_convs(pool: dict) -> bool:
     return False
 
 
+def _check_restart_lock_blocked(*, require_unlocked_awake: bool = False) -> tuple[bool, str]:
+    """重启杀进程、拉起 App 与建窗前的统一只读锁屏/纯盒盖门控。"""
+    fast_locked = _is_screen_locked_fast()
+    if fast_locked is not False:
+        return True, "screen_locked" if fast_locked is True else "lock_signal_indeterminate"
+    try:
+        c_code, c_data = run_helper_json(["check"], timeout_sec=5.0)
+    except Exception:
+        return True, "lock_signal_indeterminate"
+    if not isinstance(c_data, dict):
+        return True, "lock_signal_indeterminate"
+    diag = _extract_dump_stderr_diag(c_data)
+    merged = dict(c_data)
+    for dk, dv in diag.items():
+        if dk not in merged:
+            merged[dk] = dv
+    reason = str(merged.get("window_unavailable_reason") or "")
+    if merged.get("password_required") is True:
+        return True, reason or "password_locked"
+    if merged.get("lock_signal_indeterminate") is True:
+        return True, reason or "lock_signal_indeterminate"
+    if reason in ("password_locked", "lock_signal_indeterminate", "display_asleep_clamshell"):
+        return True, reason
+    if require_unlocked_awake:
+        if merged.get("screen_locked") is not False:
+            return True, reason or ("screen_locked" if merged.get("screen_locked") is True else "lock_signal_indeterminate")
+        if merged.get("display_asleep") is not False:
+            return True, reason or ("display_asleep" if merged.get("display_asleep") is True else "lock_signal_indeterminate")
+    if merged.get("password_required") is not False:
+        return True, reason or "lock_signal_indeterminate"
+    if c_code != 0 and not (
+        merged.get("password_required") is False
+        and merged.get("lock_signal_indeterminate") is not True
+        and reason == "no_main_window"
+    ):
+        return True, reason or "lock_signal_indeterminate"
+    return False, ""
+
+
 def restart_gemini_app_process(probe_conv_id: str = "") -> tuple[bool, str, float]:
     """执行 Gemini App 重启：osascript quit -> 等退出 -> open -g -j -a Gemini -> 等主窗口就绪。
     返回 (ok, after_timing_str, elapsed_sec)。
     """
     t0 = time.monotonic()
+    blocked_pre, blocked_pre_reason = _check_restart_lock_blocked()
+    if blocked_pre:
+        elapsed = max(0.0, time.monotonic() - t0)
+        prefix = "锁屏需密码" if blocked_pre_reason in ("password_locked", "screen_locked") else "屏幕/锁态不允许重启"
+        return False, f"{prefix}，中止重启 Gemini.app（{blocked_pre_reason}）", elapsed
     try:
         subprocess.run(
             ["osascript", "-e", 'tell application "Gemini" to quit'],
@@ -740,6 +1004,11 @@ def restart_gemini_app_process(probe_conv_id: str = "") -> tuple[bool, str, floa
                 break
             time.sleep(APP_RESTART_POLL_SEC)
 
+    blocked_launch, blocked_launch_reason = _check_restart_lock_blocked()
+    if blocked_launch:
+        elapsed = max(0.0, time.monotonic() - t0)
+        prefix = "锁屏需密码" if blocked_launch_reason in ("password_locked", "screen_locked") else "屏幕/锁态不允许重启"
+        return False, f"{prefix}，中止拉起 Gemini.app（{blocked_launch_reason}）", elapsed
     try:
         subprocess.run(
             ["open", "-g", "-j", "-a", "/Applications/Gemini.app"],
@@ -755,6 +1024,8 @@ def restart_gemini_app_process(probe_conv_id: str = "") -> tuple[bool, str, floa
     window_ready = False
     probe_sec = 0.0  # 依据: 探活耗时初值置 0，随后由单调时钟差值覆写
     probe_name = "dump"
+    no_main_window_since: float | None = None
+    opened_newchat_once = False
     while time.monotonic() < launch_deadline:
         if get_gemini_app_pids():
             p0 = time.monotonic()
@@ -763,6 +1034,44 @@ def restart_gemini_app_process(probe_conv_id: str = "") -> tuple[bool, str, floa
             if d_code == 0 and d_data.get("ok"):
                 window_ready = True
                 break
+            dump_diag = _extract_dump_stderr_diag(d_data)
+            if dump_diag:
+                merged_d = dict(d_data)
+                for dk, dv in dump_diag.items():
+                    if dk not in merged_d:
+                        merged_d[dk] = dv
+                d_data = merged_d
+            if d_data.get("password_required") is True:
+                elapsed = max(0.0, time.monotonic() - t0)
+                reason_s = d_data.get("window_unavailable_reason") or "password_locked"
+                return False, f"锁屏需密码，中止等待主窗口（{reason_s}，耗时 {elapsed:.1f}s）", elapsed
+            if (
+                d_data.get("window_unavailable_reason") == "no_main_window"
+                and not d_data.get("password_required")
+                and not d_data.get("screen_locked")
+                and not d_data.get("display_asleep")
+            ):
+                now_m = time.monotonic()
+                if no_main_window_since is None:
+                    no_main_window_since = now_m
+                elif (now_m - no_main_window_since) >= RESTART_NO_MAIN_WINDOW_WAIT_SEC and not opened_newchat_once:
+                    blocked_nc, blocked_nc_reason = _check_restart_lock_blocked(require_unlocked_awake=True)
+                    if blocked_nc:
+                        elapsed = max(0.0, time.monotonic() - t0)
+                        prefix = "锁屏需密码" if blocked_nc_reason in ("password_locked", "screen_locked") else "屏幕/锁态不允许建窗"
+                        return False, f"{prefix}，中止建窗（{blocked_nc_reason}，耗时 {elapsed:.1f}s）", elapsed
+                    opened_newchat_once = True
+                    try:
+                        subprocess.run(
+                            ["open", "-g", "googlegemini://newchat"],
+                            capture_output=True,
+                            text=True,
+                            timeout=APP_QUIT_CMD_TIMEOUT_SEC,
+                        )
+                    except Exception:
+                        pass
+            else:
+                no_main_window_since = None
         time.sleep(APP_RESTART_POLL_SEC)
 
     if window_ready and probe_conv_id:
@@ -780,6 +1089,39 @@ def restart_gemini_app_process(probe_conv_id: str = "") -> tuple[bool, str, floa
     if not window_ready:
         return False, f"主窗口未就绪(重启耗时 {elapsed:.1f}s)", elapsed
     return True, f"重启后 {probe_name} {probe_sec:.1f}s（总重启耗时 {elapsed:.1f}s）", elapsed
+
+
+def _extract_dump_stderr_diag(data: dict | None) -> dict:
+    """解析 ax_helper dump 失败 stderr 尾部 `[k=v, ...]` 诊断，兼容 Swift Optional(true)/Optional(false)/nil。"""
+    if not isinstance(data, dict):
+        return {}
+    err = data.get("error")
+    if not isinstance(err, str) or not err:
+        return {}
+    m = re.search(r"\[([^\[\]]+)\]\s*$", err.strip())
+    if not m:
+        return {}
+    out: dict = {}
+    for pair in m.group(1).split(","):
+        if "=" not in pair:
+            continue
+        key, raw_val = pair.split("=", 1)
+        k = key.strip()
+        v = raw_val.strip()
+        if not k:
+            continue
+        vl = v.lower()
+        if vl in ("optional(true)", "true"):
+            out[k] = True
+        elif vl in ("optional(false)", "false"):
+            out[k] = False
+        elif vl in ("nil", "null", "none"):
+            out[k] = None
+        elif re.fullmatch(r"-?\d+", v):
+            out[k] = int(v)
+        else:
+            out[k] = v
+    return out
 
 
 def _project_dir_for_task(task_id: str, fallback_mount: str) -> Path:
@@ -979,6 +1321,18 @@ def record_lock_hold(action: str, priority: int, wait_sec: float, hold_sec: floa
         pass
 
 
+def _parse_ticket_priority(ticket_name: str) -> int | None:
+    if not ticket_name.endswith(".ticket"):
+        return None
+    parts = ticket_name[:-7].split("_")
+    if len(parts) < 4:
+        return None
+    try:
+        return int(parts[0])
+    except ValueError:
+        return None
+
+
 def _parse_ticket_pid(ticket_name: str) -> int:
     if not ticket_name.endswith(".ticket"):
         return 0
@@ -1014,16 +1368,21 @@ def _list_live_tickets(now_ts: float) -> list[Path]:
     return live
 
 
-def has_high_priority_waiting() -> bool:
-    """判断当前是否有高优短动作（0 级）正在排队等待 dispatch.lock。"""
+def has_higher_priority_waiting(my_priority: int) -> bool:
+    """判断当前是否存在优先级严格高于 my_priority 的其他存活进程票据正在排队等待 dispatch.lock。"""
     now_ts = time.time()
-    prefix = f"{LOCK_PRIORITY_HIGH}_"
     for p in _list_live_tickets(now_ts):
-        if p.name.startswith(prefix):
+        t_prio = _parse_ticket_priority(p.name)
+        if t_prio is not None and t_prio < my_priority:
             t_pid = _parse_ticket_pid(p.name)
             if t_pid != os.getpid():
                 return True
     return False
+
+
+def has_high_priority_waiting() -> bool:
+    """判断当前是否有高优短动作（0 级）正在排队等待 dispatch.lock。"""
+    return has_higher_priority_waiting(LOCK_PRIORITY_LOW)
 
 
 @contextlib.contextmanager
@@ -1034,20 +1393,22 @@ def fair_lock(
     deadline_ts: float | None = None,
     wait_sec: float | None = None,
 ):
-    """两级优先级 + 先来先服务(FCFS)排队锁，底层仍由 dispatch.lock 互斥并记录每次持锁时长。"""
-    global _HELD_LOCK_DEPTH
+    """两级+背景三级优先级 + 先来先服务(FCFS)排队锁，底层由 dispatch.lock 互斥并记录每次持锁时长。
+
+    单向锁序约束：dispatch.lock -> pool.lock，严禁在持有 pool.lock 时申请 dispatch.lock。
+    """
     ensure_state_dirs()
     LOCK_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
-    # 依据: 若同进程在持锁期间收到 SIGTERM/SIGINT 触发信号处理器内的 stop_active_conversation/release_pool_lease，
-    # 必须直接重入复用已持有的锁，否则会在自身持锁帧上自我死锁直到 STOP_LOCK_WAIT_SEC 超时。
-    if _HELD_LOCK_DEPTH > 0:
-        _HELD_LOCK_DEPTH += 1
+    # 若同进程在持 dispatch.lock 期间收到信号进入处理器调用 stop_active_conversation，
+    # 直接重入复用已持有的锁，防止自我死锁。
+    if _LOCK_DEPTH["dispatch"] > 0:
+        _LOCK_DEPTH["dispatch"] += 1
         t0 = time.time()
         try:
             yield True
         finally:
-            _HELD_LOCK_DEPTH -= 1
-            record_lock_hold(action=action, priority=priority, wait_sec=0.0, hold_sec=max(0.0, time.time() - t0))  # 依据: 同进程重入直接复用已持有的锁，等待时间为 0
+            _LOCK_DEPTH["dispatch"] = max(0, _LOCK_DEPTH["dispatch"] - 1)
+            record_lock_hold(action=action, priority=priority, wait_sec=0.0, hold_sec=max(0.0, time.time() - t0))
         return
 
     if deadline_ts is None and wait_sec is not None:
@@ -1055,27 +1416,34 @@ def fair_lock(
 
     # 纯非阻塞模式（如后台顺手点备份提示）：仅当队列为空且 flock 立即可得时拿锁
     if wait_sec == 0.0:
-        with open(LOCK_FILE, "a+") as lf:
-            if _list_live_tickets(time.time()):
-                yield False
-                return
-            try:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                yield False
-                return
-            acquired_ts = time.time()
-            _HELD_LOCK_DEPTH += 1
-            try:
-                yield True
-            finally:
-                _HELD_LOCK_DEPTH -= 1
-                hold_sec = max(0.0, time.time() - acquired_ts)
+        locked = False
+        acquired_ts = 0.0
+        try:
+            with open(LOCK_FILE, "a+") as lf:
+                if _list_live_tickets(time.time()):
+                    yield False
+                    return
                 try:
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                record_lock_hold(action=action, priority=priority, wait_sec=0.0, hold_sec=hold_sec)  # 依据: 非阻塞模式不排队等待，wait_sec 恒为 0
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    yield False
+                    return
+                locked = True
+                acquired_ts = time.time()
+                _LOCK_DEPTH["dispatch"] += 1
+                try:
+                    yield True
+                finally:
+                    try:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            if locked:
+                # 严格在 LOCK_UN 与文件描述符关闭后再扣减重入深度
+                _LOCK_DEPTH["dispatch"] = max(0, _LOCK_DEPTH["dispatch"] - 1)
+                hold_sec = max(0.0, time.time() - acquired_ts)
+                record_lock_hold(action=action, priority=priority, wait_sec=0.0, hold_sec=hold_sec)
         return
 
     seq = next(_TICKET_SEQ)
@@ -1088,7 +1456,6 @@ def fair_lock(
         os.replace(tmp_ticket, ticket_path)
     except OSError:
         tmp_ticket.unlink(missing_ok=True)
-        # 退化到直接写 ticket
         try:
             ticket_path.write_text(f"{os.getpid()} {action}\n", encoding="utf-8")
         except OSError:
@@ -1096,40 +1463,43 @@ def fair_lock(
 
     acquired = False
     acquired_ts = 0.0
-    wait_actual = 0.0  # 依据: 实际等锁耗时初值为 0
+    wait_actual = 0.0
     try:
-        with open(LOCK_FILE, "a+") as lf:
-            while True:
-                now_ts = time.time()
-                live = _list_live_tickets(now_ts)
-                is_head = (not live) or (live[0].name == ticket_name) or (ticket_path not in live)
-                if is_head:
-                    try:
-                        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        acquired = True
-                        acquired_ts = time.time()
-                        wait_actual = max(0.0, acquired_ts - enqueue_ts)
-                        break
-                    except BlockingIOError:
-                        pass
-                if deadline_ts is not None:
-                    remaining = deadline_ts - time.time()
-                    if remaining <= 0:
-                        yield False
-                        return
-                    time.sleep(min(LOCK_QUEUE_POLL_SEC, remaining))
-                else:
-                    time.sleep(LOCK_QUEUE_POLL_SEC)
-            _HELD_LOCK_DEPTH += 1
-            try:
-                yield True
-            finally:
-                _HELD_LOCK_DEPTH -= 1
-                hold_sec = max(0.0, time.time() - acquired_ts)
+        try:
+            with open(LOCK_FILE, "a+") as lf:
+                while True:
+                    now_ts = time.time()
+                    live = _list_live_tickets(now_ts)
+                    is_head = (not live) or (live[0].name == ticket_name) or (ticket_path not in live)
+                    if is_head:
+                        try:
+                            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            acquired = True
+                            acquired_ts = time.time()
+                            wait_actual = max(0.0, acquired_ts - enqueue_ts)
+                            break
+                        except BlockingIOError:
+                            pass
+                    if deadline_ts is not None:
+                        remaining = deadline_ts - time.time()
+                        if remaining <= 0:
+                            yield False
+                            return
+                        time.sleep(min(LOCK_QUEUE_POLL_SEC, remaining))
+                    else:
+                        time.sleep(LOCK_QUEUE_POLL_SEC)
+                _LOCK_DEPTH["dispatch"] += 1
                 try:
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                    yield True
+                finally:
+                    try:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            if acquired:
+                _LOCK_DEPTH["dispatch"] = max(0, _LOCK_DEPTH["dispatch"] - 1)
+                hold_sec = max(0.0, time.time() - acquired_ts)
                 record_lock_hold(action=action, priority=priority, wait_sec=wait_actual, hold_sec=hold_sec)
     finally:
         try:
@@ -1151,53 +1521,473 @@ def acquire_dispatch_lock(lf, deadline_ts: float) -> bool:
             time.sleep(min(LOCK_POLL_INTERVAL_SEC, remaining))
 
 
-def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[int, dict]:
+def _read_phase_file(phase_file: Path) -> dict:
+    """读取 helper 节流刷盘的最后 phase 快照，用于超时强杀后回填卡点诊断字段。"""
+    if not phase_file.is_file():
+        return {}
+    try:
+        data = json.loads(phase_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _terminate_proc_two_stage(proc: subprocess.Popen, grace_sec: float = HELPER_KILL_GRACE_SEC) -> tuple[str, str]:
+    """两阶段强杀子进程：先 SIGTERM 给宽限期释放 IOPMAssertion，超时再 SIGKILL 并回收僵尸。"""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        deadline = time.monotonic() + max(0.05, float(grace_sec))
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        out, err = proc.communicate(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        out, err = "", ""
+    return (out or ""), (err or "")
+
+
+def _merge_phase_diagnostics(target: dict, phase_data: dict) -> None:
+    if not isinstance(phase_data, dict) or not phase_data:
+        return
+    if phase_data.get("phase") and not target.get("last_ax_phase"):
+        target["last_ax_phase"] = str(phase_data["phase"])
+    if phase_data.get("timeout_count") is not None and target.get("last_ax_timeout_count") is None:
+        try:
+            target["last_ax_timeout_count"] = int(phase_data["timeout_count"])
+        except (TypeError, ValueError):
+            pass
+    for ms_key in ("gate_ms", "wake_ms", "ax_scan_ms"):
+        if phase_data.get(ms_key) is not None and target.get(ms_key) is None:
+            target[ms_key] = phase_data[ms_key]
+    for diag_key in AX_LOCK_DIAG_FIELDS:
+        if diag_key in phase_data and phase_data[diag_key] is not None and diag_key not in target:
+            target[diag_key] = phase_data[diag_key]
+
+
+def run_helper_json(
+    args: list[str],
+    timeout_sec: float | None = None,
+    *,
+    preempt_priority: int | None = None,
+) -> tuple[int, dict]:
     helper = ensure_helper_binary()
+    subcmd = args[0] if args else "helper"
     if timeout_sec is not None:
         effective_timeout = max(MIN_HELPER_CALL_TIMEOUT_SEC, float(timeout_sec))
-    elif args and args[0] == "conv-status":
-        effective_timeout = get_helper_conv_status_timeout_sec()
     else:
-        effective_timeout = get_helper_call_timeout_sec()
-    subcmd = args[0] if args else "helper"
+        effective_timeout = get_helper_default_timeout_sec(subcmd)
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    phase_file = STATE_DIR / f".ax-phase-{os.getpid()}-{next(_PHASE_SEQ)}-{time.time_ns()}.json"
+    phase_tmp = Path(f"{phase_file}.tmp")
+    cmd = [str(helper)] + list(args)
+    if "--phase-file" not in args:
+        cmd += ["--phase-file", str(phase_file)]
+    env = os.environ.copy()
+    env["GEMINI_APP_RUN_PHASE_FILE"] = str(phase_file)
+
     t0 = time.monotonic()
+    deadline = t0 + effective_timeout
+    preempted = False
+    timed_out = False
+    stdout_text = ""
+    stderr_text = ""
+    returncode = 15
+    phase_data: dict = {}
+
     try:
-        res = subprocess.run([str(helper)] + args, capture_output=True, text=True, timeout=effective_timeout)
-    except subprocess.TimeoutExpired:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+    except OSError as exc:
+        phase_file.unlink(missing_ok=True)
+        phase_tmp.unlink(missing_ok=True)
+        return 15, {"ok": False, "code": 15, "error": f"启动 gemini-ax-helper 失败：{exc}"}
+
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                stdout_text, stderr_text = proc.communicate()
+                returncode = rc
+                break
+            now_m = time.monotonic()
+            if preempt_priority is not None and has_higher_priority_waiting(preempt_priority):
+                preempted = True
+                break
+            if now_m >= deadline:
+                timed_out = True
+                break
+            sleep_for = min(HELPER_PREEMPT_POLL_SEC, max(0.005, deadline - now_m))
+            time.sleep(sleep_for)
+
+        if preempted or timed_out:
+            # 强杀前先读取最后刷盘的 phase 快照；两阶段强杀后再补读一次捕捉 SIGTERM 处理器刷盘
+            phase_data = _read_phase_file(phase_file)
+            stdout_text, stderr_text = _terminate_proc_two_stage(proc, grace_sec=HELPER_KILL_GRACE_SEC)
+            phase_after = _read_phase_file(phase_file)
+            if phase_after:
+                phase_data = phase_after
+            elapsed = max(0.0, time.monotonic() - t0)
+            if preempted:
+                data: dict = {
+                    "ok": False,
+                    "code": 13,
+                    "preempted": True,
+                    "timeout": False,
+                    "error": f"gemini-ax-helper {subcmd} 已被更高优先级任务抢占让锁",
+                }
+                _merge_phase_diagnostics(data, phase_data)
+                lock_diag = extract_ax_lock_diagnostics(data)
+                record_helper_metric(
+                    subcmd=subcmd,
+                    duration_sec=elapsed,
+                    ok=False,
+                    timeout=False,
+                    code=13,
+                    gate_ms=data.get("gate_ms"),
+                    wake_ms=data.get("wake_ms"),
+                    ax_scan_ms=data.get("ax_scan_ms"),
+                    conv_scan_skipped=bool(data.get("conv_scan_skipped")),
+                    last_ax_phase=str(data.get("last_ax_phase") or ""),
+                    last_ax_timeout_count=int(data.get("last_ax_timeout_count") or 0),
+                    lock_diag=lock_diag,
+                )
+                return 13, data
+
+            data = {
+                "ok": False,
+                "code": 13,
+                "timeout": True,
+                "error": f"gemini-ax-helper {subcmd} 超时（超过 {effective_timeout:.1f}s）",
+            }
+            _merge_phase_diagnostics(data, phase_data)
+            lock_diag = extract_ax_lock_diagnostics(data)
+            record_helper_metric(
+                subcmd=subcmd,
+                duration_sec=elapsed,
+                ok=False,
+                timeout=True,
+                code=13,
+                gate_ms=data.get("gate_ms"),
+                wake_ms=data.get("wake_ms"),
+                ax_scan_ms=data.get("ax_scan_ms"),
+                conv_scan_skipped=bool(data.get("conv_scan_skipped")),
+                last_ax_phase=str(data.get("last_ax_phase") or ""),
+                last_ax_timeout_count=int(data.get("last_ax_timeout_count") or 0),
+                lock_diag=lock_diag,
+            )
+            return 13, data
+
         elapsed = max(0.0, time.monotonic() - t0)
-        record_helper_metric(subcmd=subcmd, duration_sec=elapsed, ok=False, timeout=True, code=13)
-        return 13, {
-            "ok": False,
-            "code": 13,
-            "timeout": True,
-            "error": f"gemini-ax-helper {subcmd} 超时（超过 {effective_timeout:.1f}s）",
-        }
-    elapsed = max(0.0, time.monotonic() - t0)
-    raw = res.stdout.strip()
-    data = {}
-    if raw:
-        for line in reversed(raw.splitlines()):
-            line = line.strip()
-            if line.startswith("{") and line.endswith("}"):
+        raw = (stdout_text or "").strip()
+        data = {}
+        if raw:
+            for line in reversed(raw.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        data = json.loads(line)
+                        break
+                    except json.JSONDecodeError:
+                        pass
+        if not data:
+            data = {
+                "ok": returncode == 0,
+                "code": returncode,
+                "error": (stderr_text or "").strip() or raw or f"gemini-ax-helper 异常退出（退出码 {returncode}）",
+            }
+        lock_diag = extract_ax_lock_diagnostics(data)
+        record_helper_metric(
+            subcmd=subcmd,
+            duration_sec=elapsed,
+            ok=(returncode == 0 and bool(data.get("ok"))),
+            timeout=bool(data.get("timeout")),
+            code=returncode,
+            gate_ms=data.get("gate_ms"),
+            wake_ms=data.get("wake_ms"),
+            ax_scan_ms=data.get("ax_scan_ms"),
+            conv_scan_skipped=bool(data.get("conv_scan_skipped") or returncode == 11),
+            last_ax_phase=str(data.get("last_ax_phase") or ""),
+            last_ax_timeout_count=int(data.get("last_ax_timeout_count") or 0),
+            lock_diag=lock_diag,
+        )
+        return returncode, data
+    finally:
+        # 无论正常退出、超时、抢占或异常，强制双删 phase_file 与固定 .tmp
+        for p in (phase_file, phase_tmp):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+_CG_SESSION_LOCK_CACHE: dict[str, object] = {}
+
+
+def _is_screen_locked_fast() -> bool | None:
+    """方案 C 轻量锁屏探针：通过 ctypes 直接调用 CGSessionCopyCurrentDictionary（<0.1ms，零子进程）。"""
+    try:
+        if "ready" not in _CG_SESSION_LOCK_CACHE:
+            cg_path = ctypes.util.find_library("CoreGraphics")
+            cf_path = ctypes.util.find_library("CoreFoundation")
+            if not cg_path or not cf_path:
+                _CG_SESSION_LOCK_CACHE["ready"] = False
+                return None
+            cg = ctypes.CDLL(cg_path)
+            cf = ctypes.CDLL(cf_path)
+            cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+            cg.CGSessionCopyCurrentDictionary.argtypes = []
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+            cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            cf.CFGetTypeID.restype = ctypes.c_ulong
+            cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+            cf.CFBooleanGetTypeID.restype = ctypes.c_ulong
+            cf.CFBooleanGetTypeID.argtypes = []
+            cf.CFBooleanGetValue.restype = ctypes.c_bool
+            cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+            cf.CFNumberGetTypeID.restype = ctypes.c_ulong
+            cf.CFNumberGetTypeID.argtypes = []
+            cf.CFNumberGetValue.restype = ctypes.c_bool
+            cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            cf.CFRelease.restype = None
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+            # kCFStringEncodingUTF8 = 0x08000100
+            key_ref = cf.CFStringCreateWithCString(None, b"CGSSessionScreenIsLocked", 0x08000100)
+            _CG_SESSION_LOCK_CACHE["cg"] = cg
+            _CG_SESSION_LOCK_CACHE["cf"] = cf
+            _CG_SESSION_LOCK_CACHE["key"] = key_ref
+            _CG_SESSION_LOCK_CACHE["bool_tid"] = cf.CFBooleanGetTypeID()
+            _CG_SESSION_LOCK_CACHE["num_tid"] = cf.CFNumberGetTypeID()
+            _CG_SESSION_LOCK_CACHE["ready"] = bool(key_ref)
+        if not _CG_SESSION_LOCK_CACHE.get("ready"):
+            return None
+        cg = _CG_SESSION_LOCK_CACHE["cg"]
+        cf = _CG_SESSION_LOCK_CACHE["cf"]
+        key_ref = _CG_SESSION_LOCK_CACHE["key"]
+        d_ref = cg.CGSessionCopyCurrentDictionary()
+        if not d_ref:
+            return None
+        try:
+            v_ref = cf.CFDictionaryGetValue(d_ref, key_ref)
+            if not v_ref:
+                return False
+            tid = cf.CFGetTypeID(v_ref)
+            if tid == _CG_SESSION_LOCK_CACHE["bool_tid"]:
+                return bool(cf.CFBooleanGetValue(v_ref))
+            if tid == _CG_SESSION_LOCK_CACHE["num_tid"]:
+                num = ctypes.c_int(0)
+                # kCFNumberIntType = 9
+                if cf.CFNumberGetValue(v_ref, 9, ctypes.byref(num)):
+                    return num.value != 0
+            return None
+        finally:
+            cf.CFRelease(d_ref)
+    except Exception:
+        return None
+
+
+class DisplayWakeLease:
+    """方案 C 保活租约：默认仅挂 caffeinate -i -w <pid> 防整机休眠不烧 OLED；仅显式 KEEP_DISPLAY_AWAKE=1 时加 -d。"""
+
+    def __init__(self, owner_pid: int | None = None):
+        self.owner_pid = int(owner_pid or os.getpid())
+        self.keep_display = os.environ.get("GEMINI_APP_KEEP_DISPLAY_AWAKE", "").strip() == "1"
+        self.proc: subprocess.Popen | None = None
+        self.last_cmd: list[str] = []
+        self.expires_at: float = 0.0
+        self._last_lock_check_ts: float = 0.0
+        self.suspended_for_lock: bool = False
+
+    def _build_cmd(self, ttl_sec: int) -> list[str]:
+        caffeinate_bin = shutil.which("caffeinate") or "caffeinate"
+        cmd = [caffeinate_bin, "-i"]
+        if self.keep_display:
+            cmd.append("-d")
+        cmd += ["-w", str(self.owner_pid), "-t", str(max(1, min(int(ttl_sec), 1800)))]
+        return cmd
+
+    def start(self, remaining_sec: float) -> bool:
+        if self.proc is not None and self.proc.poll() is None:
+            return True
+        ttl = max(1, min(int(max(60.0, remaining_sec)), 1800))
+        cmd = self._build_cmd(ttl)
+        self.last_cmd = list(cmd)
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.expires_at = time.monotonic() + ttl
+            self._last_lock_check_ts = time.monotonic()
+            return True
+        except OSError:
+            self.proc = None
+            return False
+
+    def suspend_for_lock(self) -> None:
+        self.suspended_for_lock = True
+        self.revoke()
+
+    def resume_after_unlock(self, remaining_sec: float) -> bool:
+        if not self.suspended_for_lock:
+            return self.proc is not None and self.proc.poll() is None
+        self.suspended_for_lock = False
+        return self.start(remaining_sec)
+
+    def renew_if_needed(self, remaining_sec: float, *, screen_locked: bool = False) -> None:
+        if screen_locked:
+            self.suspend_for_lock()
+            return
+        if self.suspended_for_lock:
+            return
+        now_m = time.monotonic()
+        if self.keep_display and (now_m - self._last_lock_check_ts) >= KEEP_DISPLAY_LOCK_SLICE_SEC:
+            self._last_lock_check_ts = now_m
+            locked_now = _is_screen_locked_fast()
+            if locked_now is not False:
+                self.suspend_for_lock()
+                return
+        if self.proc is None or self.proc.poll() is not None or (self.expires_at - now_m) < 60.0:
+            self.revoke()
+            self.start(remaining_sec)
+
+    def revoke(self) -> None:
+        proc = self.proc
+        self.proc = None
+        self.expires_at = 0.0
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            deadline = time.monotonic() + 0.3
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if proc.poll() is None:
                 try:
-                    data = json.loads(line)
-                    break
-                except json.JSONDecodeError:
+                    proc.kill()
+                except OSError:
                     pass
-    if not data:
-        data = {
-            "ok": res.returncode == 0,
-            "code": res.returncode,
-            "error": res.stderr.strip() or raw or f"gemini-ax-helper 异常退出（退出码 {res.returncode}）",
-        }
-    record_helper_metric(
-        subcmd=subcmd,
-        duration_sec=elapsed,
-        ok=(res.returncode == 0 and bool(data.get("ok"))),
-        timeout=bool(data.get("timeout")),
-        code=res.returncode,
-    )
-    return res.returncode, data
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
+def should_poll_with_no_wake(
+    now: float,
+    latest_progress_ts: float,
+    last_wake_probe_ts: float,
+    *,
+    progress_threshold_sec: float = POLL_NO_WAKE_PROGRESS_SEC,
+    cooldown_sec: float = POLL_WAKE_PROBE_COOLDOWN_SEC,
+) -> bool:
+    """方案 C 轮询态唤醒门控：180s 内有进展或距上次探测唤醒未满 180s 时传 --no-wake 保持黑屏。"""
+    if (now - latest_progress_ts) < progress_threshold_sec:
+        return True
+    if (now - last_wake_probe_ts) < cooldown_sec:
+        return True
+    return False
+
+
+def new_poll_tracker() -> dict:
+    return {
+        "confirmed_not_found_sec": 0.0,
+        "confirmed_not_found_hits": 0,
+        "last_scanned_not_found_ts": None,
+        "needs_attention_elapsed_sec": 0.0,
+        "needs_attention_hits": 0,
+        "last_scanned_needs_attn_ts": None,
+        "last_unlocked_nowake_ts": None,
+    }
+
+
+def reset_poll_not_found(tracker: dict) -> None:
+    tracker["confirmed_not_found_sec"] = 0.0
+    tracker["confirmed_not_found_hits"] = 0
+    tracker["last_scanned_not_found_ts"] = None
+
+
+def reset_poll_needs_attention(tracker: dict) -> None:
+    tracker["needs_attention_elapsed_sec"] = 0.0
+    tracker["needs_attention_hits"] = 0
+    tracker["last_scanned_needs_attn_ts"] = None
+
+
+def reset_poll_tracker_all(tracker: dict) -> None:
+    reset_poll_not_found(tracker)
+    reset_poll_needs_attention(tracker)
+    tracker["last_unlocked_nowake_ts"] = None
+
+
+def classify_poll_skip(chk_code: int, chk_data: dict) -> str:
+    """将轮询帧分为 valid / nowake_a(免密自愿冷却跳过) / locked_or_skip_b(真锁屏或故障跳过) / other_error。"""
+    if (
+        chk_code == 0
+        and bool(chk_data.get("ok"))
+        and not bool(chk_data.get("conv_scan_skipped"))
+        and not bool(chk_data.get("ax_ipc_degraded"))
+    ):
+        return "valid"
+    reason = str(chk_data.get("window_unavailable_reason") or "")
+    if not chk_data.get("password_required") and reason in ("display_asleep_no_wake", "screen_locked_no_wake"):
+        return "nowake_a"
+    unavail, _ = is_screen_or_window_unavailable(chk_data, chk_code)
+    if unavail or chk_data.get("timeout") or chk_data.get("ax_ipc_degraded") or chk_data.get("conv_scan_skipped"):
+        return "locked_or_skip_b"
+    return "other_error"
+
+
+def apply_poll_skip_transition(tracker: dict, kind: str, now: float) -> None:
+    """A/B 两类跳过锚点分流：
+    - A 类（免密 --no-wake 自愿跳过）：保留嫌疑锚点与计数；仅在任一嫌疑锚点非空时记录 last_unlocked_nowake_ts。
+    - B 类（真锁屏/盒盖/未知/唤醒失败）：先按 last_unlocked_nowake_ts 结算（绝不含锁屏增量），再全清三锚点。
+    """
+    if kind == "nowake_a":
+        if tracker.get("last_scanned_not_found_ts") is not None or tracker.get("last_scanned_needs_attn_ts") is not None:
+            tracker["last_unlocked_nowake_ts"] = now
+    elif kind == "locked_or_skip_b":
+        settle_ts = tracker.get("last_unlocked_nowake_ts")
+        if settle_ts is not None:
+            s_ts = float(settle_ts)
+            if tracker.get("last_scanned_not_found_ts") is not None:
+                tracker["confirmed_not_found_sec"] = float(tracker.get("confirmed_not_found_sec") or 0.0) + max(
+                    0.0, s_ts - float(tracker["last_scanned_not_found_ts"])
+                )
+            if tracker.get("last_scanned_needs_attn_ts") is not None:
+                tracker["needs_attention_elapsed_sec"] = float(tracker.get("needs_attention_elapsed_sec") or 0.0) + max(
+                    0.0, s_ts - float(tracker["last_scanned_needs_attn_ts"])
+                )
+        tracker["last_scanned_not_found_ts"] = None
+        tracker["last_scanned_needs_attn_ts"] = None
+        tracker["last_unlocked_nowake_ts"] = None
 
 
 def create_task_dir(project_dir: Path) -> tuple[str, Path]:
@@ -1473,12 +2263,16 @@ def downgrade_result_to_partial(result_path: Path, issues: list[str]) -> None:
 
 
 def save_state(state_file: Path, state: dict):
-    tmp = state_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(state_file)
+    tmp = state_file.with_name(f"{state_file.name}.{os.getpid()}.{next(_POOL_TMP_SEQ)}.tmp")
+    try:
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, state_file)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
-def load_pool() -> dict:
+def _load_pool_unlocked() -> dict:
     if not POOL_FILE.exists():
         return {"conversations": {}}
     try:
@@ -1488,6 +2282,10 @@ def load_pool() -> dict:
     except Exception:
         pass
     return {"conversations": {}}
+
+
+def load_pool() -> dict:
+    return _load_pool_unlocked()
 
 
 def get_reserve_sec() -> float:
@@ -1519,7 +2317,7 @@ def format_conv_title(line: str, brief_short: str, app_tag: str) -> str:
 
 
 def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool, str]:
-    """调用 helper 给侧栏会话改名；失败只记警告、不抛异常、不影响派活。"""
+    """调用 helper 给侧栏会话改名；code=20（隐藏/最小化）静默视为预期跳过，失败只记警告不影响派活。"""
     cid = (conv_id or "").strip()
     title = (conv_title or "").strip()[:MAX_CONV_TITLE_CHARS]
     if not cid or not title:
@@ -1530,6 +2328,8 @@ def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool
     )
     if r_code == 0 and r_resp.get("ok"):
         return True, ""
+    if r_code == EXIT_CODE_ACTION_SKIPPED_WINDOW_STATE or r_resp.get("code") == EXIT_CODE_ACTION_SKIPPED_WINDOW_STATE:
+        return False, str(r_resp.get("skipped_reason") or "window_state_skipped")
     err = str(r_resp.get("error") or r_resp.get("message") or f"exit {r_code}")
     eprint(f"[gemini-app-run] 警告：重命名会话 {cid} 为「{title}」失败（code={r_code}：{err}），不影响任务继续。")
     return False, err
@@ -1577,12 +2377,137 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
     return pruned
 
 
-def save_pool(pool: dict):
+def _save_pool_unlocked(pool: dict) -> None:
+    """使用进程与序号唯一临时文件原子替换 conv_pool.json；任何异常（含 SIGTERM/SystemExit）均兜底清理 .tmp。"""
     ensure_state_dirs()
     prune_idle_pool_entries(pool)
-    tmp = POOL_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(pool, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(POOL_FILE)
+    tmp = POOL_FILE.with_name(f"{POOL_FILE.name}.{os.getpid()}.{next(_POOL_TMP_SEQ)}.tmp")
+    try:
+        tmp.write_text(json.dumps(pool, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, POOL_FILE)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def save_pool(pool: dict):
+    _save_pool_unlocked(pool)
+
+
+def _apply_lease_release(
+    pool: dict,
+    conv_id: str,
+    owner_pid: int,
+    last_done: bool | None = None,
+    last_outcome: str = "",
+) -> bool:
+    entry = pool.get("conversations", {}).get(conv_id)
+    if isinstance(entry, dict) and int(entry.get("busy_pid") or 0) == owner_pid:
+        now = time.time()
+        entry["status"] = "idle"
+        entry["busy_pid"] = 0
+        entry["task_id"] = ""
+        entry["last_used_ts"] = now
+        if last_done is not None:
+            entry["last_done"] = bool(last_done)
+        if last_outcome:
+            entry["last_outcome"] = last_outcome
+        if last_done is True or last_outcome == "done":
+            reserve_sec = get_reserve_sec()
+            entry["reserved_until"] = (now + reserve_sec) if reserve_sec > 0 else 0.0
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def acquire_pool_flock(action: str = "pool-op"):
+    """获取独立轻量 pool.lock（单向锁序 dispatch.lock -> pool.lock，持有期零 AX、零 sleep）。"""
+    ensure_state_dirs()
+    t0 = time.monotonic()
+    fd = os.open(str(POOL_LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
+        wait_sec = max(0.0, time.monotonic() - t0)
+        if wait_sec > POOL_LOCK_WAIT_WARN_SEC:
+            record_lock_hold(action="pool-lock-wait", priority=LOCK_PRIORITY_HIGH, wait_sec=wait_sec, hold_sec=0.0)
+        _LOCK_DEPTH["pool"] += 1
+        yield
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        # 严格在 flock(LOCK_UN) 与 close(fd) 完成之后再扣减重入深度，防止重入窗口期信号误判锁已释放
+        if locked:
+            _LOCK_DEPTH["pool"] = max(0, _LOCK_DEPTH["pool"] - 1)
+
+
+def mutate_pool_locked(mutator, *, action: str = "pool-mutate"):
+    """pool.lock 原子事务：现读 -> 纯内存修改(<2ms) -> 唯一 .tmp + os.replace。
+
+    若 mutator 返回 _POOL_NO_SAVE 则跳过落盘。
+    异常/信号安全（r3 P2-2）：
+    - main_saved 仅在主事务 os.replace 成功后置 True；
+    - finally 刷盘 _DEFERRED_RELEASES 前若 not main_saved，必须重新 _load_pool_unlocked()，严禁持久化半脏内存态；
+    - 严格在 flock(LOCK_UN) 与 close(fd) 之后再扣减 _LOCK_DEPTH["pool"]。
+    """
+    ensure_state_dirs()
+    t0 = time.monotonic()
+    fd = os.open(str(POOL_LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    main_saved = False
+    pool: dict | None = None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
+        wait_sec = max(0.0, time.monotonic() - t0)
+        if wait_sec > POOL_LOCK_WAIT_WARN_SEC:
+            record_lock_hold(action="pool-lock-wait", priority=LOCK_PRIORITY_HIGH, wait_sec=wait_sec, hold_sec=0.0)
+        _LOCK_DEPTH["pool"] += 1
+        pool = _load_pool_unlocked()
+        result = mutator(pool)
+        if result is not _POOL_NO_SAVE:
+            _save_pool_unlocked(pool)
+            main_saved = True
+        return result
+    finally:
+        while locked and _DEFERRED_RELEASES:
+            deferred_batch = list(_DEFERRED_RELEASES)
+            _DEFERRED_RELEASES.clear()
+            try:
+                target_pool = pool if (main_saved and isinstance(pool, dict)) else _load_pool_unlocked()
+                dirty = False
+                for d_cid, d_pid, d_done, d_outcome in deferred_batch:
+                    if _apply_lease_release(target_pool, d_cid, d_pid, d_done, d_outcome):
+                        dirty = True
+                if dirty:
+                    _save_pool_unlocked(target_pool)
+                    pool = target_pool
+                    main_saved = True
+            except BaseException:
+                _DEFERRED_RELEASES.extend(deferred_batch)
+                break
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if locked:
+            _LOCK_DEPTH["pool"] = max(0, _LOCK_DEPTH["pool"] - 1)
 
 
 def reap_dead_pool_leases(pool: dict) -> bool:
@@ -1670,18 +2595,24 @@ def filter_preferred_convs_live(
     excluded_convs: list[str],
     pool: dict,
     dispatch_deadline_ts: float | None = None,
-) -> tuple[list[str], list[str], bool]:
-    """派发前对候选复用会话做实时 conv-status 校验，排除 needs_attention / in_progress / 超时的会话。"""
+) -> tuple[list[str], list[str], list[str], tuple[int, dict] | None]:
+    """派发前对候选复用会话做实时 conv-status 校验。
+
+    返回四元组 (filtered, excluded, dirty_cids, abort_pair)：
+    - 解锁态 app_not_running（allow_cold_start=True）：首拍短路停止探测其余候选并放行冷启动 dispatch；
+    - 权限缺失(10)或真锁屏/息屏等不可用态(11)：首拍通过 abort_pair 短路退出派发；
+    - 其余非零码或超时一律归入 excluded，严禁穿透落入 filtered；
+    - 函数内不写回磁盘也不跨 helper 调用修改内存 pool 快照，脏会话仅通过 dirty_cids 返回由外层 mutate_pool_locked 提交。
+    """
     if not preferred_convs:
-        return [], excluded_convs, False
+        return [], excluded_convs, [], None
     filtered: list[str] = []
     excluded_set = set(excluded_convs)
-    pool_dirty = False
-    convs = pool.setdefault("conversations", {})
+    dirty_cids: list[str] = []
     checks = 0
-    for cid in preferred_convs:
+    for idx, cid in enumerate(preferred_convs):
         if filtered or checks >= MAX_LIVE_CONV_CHECKS:
-            filtered.append(cid)  # 不再逐个实时查,保持原顺序交给派发;发不出去另有换新对话兜底
+            filtered.append(cid)
             continue
         chk_timeout = get_helper_conv_status_timeout_sec()
         if dispatch_deadline_ts is not None:
@@ -1691,35 +2622,47 @@ def filter_preferred_convs_live(
             chk_timeout = min(chk_timeout, max(MIN_HELPER_CALL_TIMEOUT_SEC, rem))
         checks += 1
         chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=chk_timeout)
-        if chk_data.get("timeout"):
+        if chk_code == 10:
+            return [], sorted(excluded_set), dirty_cids, (10, chk_data)
+        if _is_cold_start_allowed(chk_data):
+            eprint("[gemini-app-run] 检测到 Gemini.app 未运行且未锁屏，跳过其余候选预检并放行冷启动派发。")
+            filtered.extend(preferred_convs[idx:])
+            break
+        unavail, u_reason = is_screen_or_window_unavailable(chk_data, chk_code, allow_cold_start=True)
+        if unavail:
+            abort_data = dict(chk_data or {})
+            abort_data.setdefault("ok", False)
+            abort_data["code"] = 11
+            abort_data.setdefault("error", f"宿主屏幕/窗口暂不可用（{u_reason}），中止派发")
+            return [], sorted(excluded_set), dirty_cids, (11, abort_data)
+        if chk_data.get("timeout") or _is_true_app_ax_timeout(chk_data):
             excluded_set.add(cid)
-            eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时。")
+            eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时或 AX 熔断。")
             continue
-        if chk_code == 0 and chk_data.get("ok"):
-            if (
-                chk_data.get("gemini_running")
-                and not chk_data.get("conv_found")
-                and "未能读取" not in str(chk_data.get("message") or "")
-            ):
+        if (
+            chk_code == 0
+            and chk_data.get("ok")
+            and not chk_data.get("conv_scan_skipped")
+            and not chk_data.get("ax_ipc_degraded")
+        ):
+            if not chk_data.get("conv_found"):
                 excluded_set.add(cid)
                 eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
                 continue
-            if chk_data.get("conv_found"):
-                if chk_data.get("needs_attention"):
-                    excluded_set.add(cid)
-                    entry = convs.get(cid)
-                    if isinstance(entry, dict):
-                        entry["last_done"] = False
-                        entry["last_outcome"] = "needs_attention"
-                        pool_dirty = True
-                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态为「需要注意」(等人确认)。")
-                    continue
-                if chk_data.get("in_progress"):
-                    excluded_set.add(cid)
-                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态仍为「进行中」。")
-                    continue
-        filtered.append(cid)
-    return filtered, sorted(excluded_set), pool_dirty
+            if chk_data.get("needs_attention"):
+                excluded_set.add(cid)
+                dirty_cids.append(cid)
+                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态为「需要注意」(等人确认)。")
+                continue
+            if chk_data.get("in_progress"):
+                excluded_set.add(cid)
+                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态仍为「进行中」。")
+                continue
+            filtered.append(cid)
+            continue
+        excluded_set.add(cid)
+        eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 返回非预期结果（code={chk_code}）。")
+    return filtered, sorted(excluded_set), dirty_cids, None
 
 
 def release_pool_lease(
@@ -1728,27 +2671,17 @@ def release_pool_lease(
     last_done: bool | None = None,
     last_outcome: str = "",
 ):
+    """通过独立轻量 pool.lock 原子释放租约，绝不抢占 dispatch.lock；若在持锁帧重入则入队延迟刷盘防死锁。"""
     if not conv_id:
+        return
+    if _LOCK_DEPTH["pool"] > 0:
+        _DEFERRED_RELEASES.append((conv_id, owner_pid, last_done, last_outcome))
         return
     ensure_state_dirs()
     try:
-        with fair_lock("release-lease", LOCK_PRIORITY_HIGH):
-            pool = load_pool()
-            entry = pool.get("conversations", {}).get(conv_id)
-            if isinstance(entry, dict) and int(entry.get("busy_pid") or 0) == owner_pid:
-                now = time.time()
-                entry["status"] = "idle"
-                entry["busy_pid"] = 0
-                entry["task_id"] = ""
-                entry["last_used_ts"] = now
-                if last_done is not None:
-                    entry["last_done"] = bool(last_done)
-                if last_outcome:
-                    entry["last_outcome"] = last_outcome
-                if last_done is True or last_outcome == "done":
-                    reserve_sec = get_reserve_sec()
-                    entry["reserved_until"] = (now + reserve_sec) if reserve_sec > 0 else 0.0
-                save_pool(pool)
+        def _mut(pool: dict):
+            return True if _apply_lease_release(pool, conv_id, owner_pid, last_done, last_outcome) else _POOL_NO_SAVE
+        mutate_pool_locked(_mut, action="release-lease")
     except OSError:
         pass
 
@@ -1764,14 +2697,17 @@ def dispatch_new_conversation_locked(
     conv_title: str = "",
     app_tag: str = "",
 ) -> tuple[int, dict, str]:
-    """在 dispatch.lock 保护下排除所有已知旧会话并强制改开新对话重派一次。"""
+    """在 dispatch.lock 保护下排除所有已知旧会话并强制改开新对话重派一次；池读写走 pool.lock 原子事务。"""
     ensure_state_dirs()
     new_cid = ""
     with fair_lock("dispatch-new", LOCK_PRIORITY_LOW):
-        pool = load_pool()
-        if reap_dead_pool_leases(pool):
-            save_pool(pool)
-        all_excluded = sorted(set(pool.get("conversations", {}).keys()) | set(extra_excluded))
+        def _reap_and_keys(pool: dict):
+            changed = reap_dead_pool_leases(pool)
+            keys = sorted(set(pool.get("conversations", {}).keys()) | set(extra_excluded))
+            return keys if changed else _POOL_NO_SAVE
+        all_excluded = mutate_pool_locked(_reap_and_keys, action="dispatch-new-reap")
+        if all_excluded is _POOL_NO_SAVE:
+            all_excluded = sorted(set(_load_pool_unlocked().get("conversations", {}).keys()) | set(extra_excluded))
         helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
         if mount_dir:
             helper_args += ["--mount-dir", mount_dir]
@@ -1785,23 +2721,24 @@ def dispatch_new_conversation_locked(
             new_cid = resp.get("conv_id") or ""
             actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
             if new_cid:
-                convs = pool.setdefault("conversations", {})
-                prev_turns = int((convs.get(new_cid) or {}).get("turns") or 0)
-                convs[new_cid] = {
-                    "mount_dir": actual_mount_now,
-                    "status": "busy",
-                    "busy_pid": my_pid,
-                    "task_id": task_id,
-                    "turns": prev_turns + 1,
-                    "last_used_ts": time.time(),
-                    "last_done": False,
-                    "last_outcome": "running",
-                }
-                if conv_title:
-                    convs[new_cid]["conv_title"] = conv_title
-                if app_tag:
-                    convs[new_cid]["app_tag"] = app_tag
-                save_pool(pool)
+                def _claim(pool: dict):
+                    convs = pool.setdefault("conversations", {})
+                    prev_turns = int((convs.get(new_cid) or {}).get("turns") or 0)
+                    convs[new_cid] = {
+                        "mount_dir": actual_mount_now,
+                        "status": "busy",
+                        "busy_pid": my_pid,
+                        "task_id": task_id,
+                        "turns": prev_turns + 1,
+                        "last_used_ts": time.time(),
+                        "last_done": False,
+                        "last_outcome": "running",
+                    }
+                    if conv_title:
+                        convs[new_cid]["conv_title"] = conv_title
+                    if app_tag:
+                        convs[new_cid]["app_tag"] = app_tag
+                mutate_pool_locked(_claim, action="dispatch-new-claim")
                 if conv_title:
                     rename_conversation_best_effort(new_cid, conv_title)
     return code, resp, new_cid
@@ -1967,17 +2904,27 @@ def _flock_with_wait(lf, wait_sec: float) -> bool:
             time.sleep(0.2)  # 依据: 派发一次持锁几十秒,0.2 秒探一次足够抢到释放空档又不占 CPU
 
 
-def try_check_conv_status_nonblocking(conv_id: str, *, allow_tool: bool = False) -> tuple[bool, dict]:
-    """高优排队获取 dispatch.lock 后轻量查询本件会话是否仍在进行中（仅读侧边栏/正文 stop_button）。"""
+def try_check_conv_status_nonblocking(
+    conv_id: str,
+    *,
+    allow_tool: bool = False,
+    no_wake: bool = False,
+) -> tuple[bool, dict]:
+    """高优排队获取 dispatch.lock 后轻量查询本件会话状态；透传 _code/code 供轮询态精确区分 11/13/0。"""
     ensure_state_dirs()
     with fair_lock("conv-status", LOCK_PRIORITY_HIGH, wait_sec=get_status_lock_wait_sec()) as locked:
         if not locked:
-            return False, {"ok": True, "lock_busy": True}
+            return False, {"ok": True, "lock_busy": True, "_code": 0, "code": 0}
         argv = ["conv-status", "--conv-id", conv_id]
         if allow_tool:
             argv.append("--allow-tool-confirmation")
+        if no_wake:
+            argv.append("--no-wake")
         code, data = run_helper_json(argv)
-    return (code == 0 and bool(data.get("ok"))), data
+    out = dict(data) if isinstance(data, dict) else {}
+    out["_code"] = int(code)
+    out.setdefault("code", int(code))
+    return (code == 0 and bool(out.get("ok"))), out
 
 
 def stop_active_conversation(conv_id: str) -> bool:
@@ -2017,15 +2964,33 @@ def get_extend_step_sec() -> float:
 
 
 def check_conv_health_locked(conv_id: str, pool: dict) -> tuple[bool, int, str, dict]:
-    """在调用方持有 dispatch.lock 时校验目标会话是否健康可追问。"""
+    """在调用方持有 dispatch.lock 时校验目标会话是否健康可追问。
+
+    严格保持 allow_cold_start=False：app_not_running / 锁屏 / 息屏 / conv_scan_skipped 一律返 11，
+    超时返 13，仅在确实完成侧栏扫描（conv_scan_skipped=False）且未找到时才返 18。
+    """
     entry = (pool.get("conversations") or {}).get(conv_id)
     if isinstance(entry, dict) and entry.get("status") == "busy":
         busy_pid = int(entry.get("busy_pid") or 0)
         if busy_pid and pid_alive(busy_pid):
             return (False, EXIT_CODE_CONV_UNHEALTHY, f"原会话 {conv_id} 仍在运行中（PID {busy_pid}），无法追问，请改用新派", {"conv_id": conv_id, "in_progress": True})
     code, data = run_helper_json(["conv-status", "--conv-id", conv_id])
-    if code != 0 or not data.get("ok") or not data.get("conv_found"):
-        return (False, EXIT_CODE_CONV_UNHEALTHY, f"原会话 {conv_id} 未找到或不可用，无法追问，请改用新派", data)
+    if code == 10:
+        return (False, 10, f"缺少 macOS 辅助功能权限，无法检测会话 {conv_id} 状态", data)
+    if data.get("timeout") or _is_true_app_ax_timeout(data) or code == 13:
+        return (False, 13, f"检测会话 {conv_id} 状态超时或 AX 熔断，请稍后重试，勿误弃原会话", data)
+    unavail, u_reason = is_screen_or_window_unavailable(data, code)
+    if unavail:
+        if not data.get("password_required"):
+            msg = f"宿主屏幕未唤醒或窗口暂不可用（{u_reason}），屏幕未唤醒可原会话重试，勿误弃原会话（会话 {conv_id}）"
+        else:
+            msg = f"宿主已锁屏或锁信号未知（{u_reason}），解锁后可继续追问原会话，请勿误弃改派新对话（会话 {conv_id}）"
+        return (False, 11, msg, data)
+    if code != 0 or not data.get("ok") or data.get("ax_ipc_degraded") or data.get("conv_scan_skipped"):
+        ret_code = code if (code and code != EXIT_CODE_CONV_UNHEALTHY) else 13
+        return (False, ret_code, data.get("error") or f"检测会话 {conv_id} 状态失败（code={code}）", data)
+    if not data.get("conv_found"):
+        return (False, EXIT_CODE_CONV_UNHEALTHY, f"原会话 {conv_id} 在侧边栏未找到，无法追问，请改用新派", data)
     if data.get("needs_attention"):
         return (False, EXIT_CODE_NEEDS_ATTENTION, f"原会话 {conv_id} 处于「需要注意」(等人确认)，无法追问，请改用新派", data)
     if data.get("in_progress"):
@@ -2040,10 +3005,13 @@ def cmd_conv_health(args) -> int:
         return 2
     ensure_state_dirs()
     with fair_lock("conv-health", LOCK_PRIORITY_LOW):
-        pool = load_pool()
-        if reap_dead_pool_leases(pool):
-            save_pool(pool)
-        healthy, code, msg, data = check_conv_health_locked(args.conv_id, pool)
+        pool_box: dict = {}
+        def _reap_read(pool: dict):
+            changed = reap_dead_pool_leases(pool)
+            pool_box["pool"] = pool
+            return True if changed else _POOL_NO_SAVE
+        mutate_pool_locked(_reap_read, action="conv-health-reap")
+        healthy, code, msg, data = check_conv_health_locked(args.conv_id, pool_box.get("pool") or {})
     if getattr(args, "json", False):
         print(json.dumps({"ok": healthy, "code": code, "conv_id": args.conv_id, "message": msg, "status": data}, ensure_ascii=False))
     elif not healthy:
@@ -2052,25 +3020,64 @@ def cmd_conv_health(args) -> int:
 
 
 def steer_conv_locked(conv_id: str, mount_dir: str, prompt: str) -> tuple[bool, str, dict]:
-    """在 dispatch.lock 保护下：先 conv-status 确认在跑，若在跑则 stop-conv 等停下，再 continue-conv 发新指令。"""
+    """在 dispatch.lock 保护下：先 conv-status 确认在跑，若在跑则 stop-conv 等停下，再 continue-conv 发新指令。
+
+    r4 P2-1 两分法约定：
+    - 仅在首步 conv-status 因可恢复宿主/锁状态（code==11，零 UI 副作用）或锁忙失败时标记 _steer_retryable=True；
+    - 侧栏真未找到(18)、权限缺失(10)、或已进入 stop-conv/continue-conv 后的任何失败均标记 _steer_retryable=False，防循环打断。
+    """
     ensure_state_dirs()
-    with fair_lock("steer-conv", LOCK_PRIORITY_LOW):
+    with fair_lock("steer-conv", LOCK_PRIORITY_LOW) as locked:
+        if not locked:
+            return (False, "派发锁忙，中途插话暂缓", {"code": 13, "_code": 13, "lock_busy": True, "_steer_retryable": True})
         st_code, st_data = run_helper_json(["conv-status", "--conv-id", conv_id])
-        if st_code != 0 or not st_data.get("ok") or not st_data.get("conv_found"):
-            return (False, st_data.get("error") or f"侧边栏未找到会话 {conv_id}", st_data)
-        if st_data.get("in_progress"):
+        st_out = dict(st_data) if isinstance(st_data, dict) else {}
+        st_out["_code"] = int(st_code)
+        st_out.setdefault("code", int(st_code))
+        if st_code == 10:
+            st_out["_steer_retryable"] = False
+            return (False, st_out.get("error") or "缺少 macOS 辅助功能权限", st_out)
+        unavail, u_reason = is_screen_or_window_unavailable(st_out, st_code)
+        if unavail:
+            st_out["code"] = 11
+            st_out["_code"] = 11
+            st_out["_steer_retryable"] = True
+            hint = "屏幕未唤醒或窗口暂不可用，可重试" if not st_out.get("password_required") else "屏幕已锁屏，解锁后重试"
+            return (False, f"中途插话暂缓（code=11, {u_reason}）：{hint}（保留 steer_file 待下一拍重试）", st_out)
+        if st_out.get("timeout") or _is_true_app_ax_timeout(st_out) or st_code == 13:
+            st_out["_code"] = 13
+            st_out["code"] = 13
+            st_out["_steer_retryable"] = False
+            return (False, st_out.get("error") or f"检测会话 {conv_id} 状态超时", st_out)
+        if st_code != 0 or not st_out.get("ok") or st_out.get("ax_ipc_degraded") or st_out.get("conv_scan_skipped"):
+            st_out["_steer_retryable"] = False
+            return (False, st_out.get("error") or f"检测会话 {conv_id} 状态失败（code={st_code}）", st_out)
+        if not st_out.get("conv_found"):
+            st_out["code"] = EXIT_CODE_CONV_UNHEALTHY
+            st_out["_code"] = EXIT_CODE_CONV_UNHEALTHY
+            st_out["_steer_retryable"] = False
+            return (False, st_out.get("error") or f"侧边栏未找到会话 {conv_id}", st_out)
+        if st_out.get("in_progress"):
             stop_code, stop_data = run_helper_json(["stop-conv", "--conv-id", conv_id])
             if stop_code != 0 or not stop_data.get("ok") or not stop_data.get("stopped"):
-                return (False, stop_data.get("error") or f"停止会话 {conv_id} 失败", stop_data)
+                stop_out = dict(stop_data) if isinstance(stop_data, dict) else {}
+                stop_out["_code"] = int(stop_code)
+                stop_out.setdefault("code", int(stop_code))
+                stop_out["_steer_retryable"] = False
+                return (False, stop_out.get("error") or f"停止会话 {conv_id} 失败", stop_out)
         c_code, c_data = run_helper_json([
             "continue-conv",
             "--conv-id", conv_id,
             "--mount-dir", mount_dir,
             "--prompt", prompt,
         ])
-        if c_code == 0 and c_data.get("ok") and c_data.get("continued"):
-            return (True, "ok", c_data)
-        return (False, c_data.get("error") or c_data.get("message") or "发送中途插话指令失败", c_data)
+        c_out = dict(c_data) if isinstance(c_data, dict) else {}
+        c_out["_code"] = int(c_code)
+        c_out.setdefault("code", int(c_code))
+        c_out["_steer_retryable"] = False
+        if c_code == 0 and c_out.get("ok") and c_out.get("continued"):
+            return (True, "ok", c_out)
+        return (False, c_out.get("error") or c_out.get("message") or "发送中途插话指令失败", c_out)
 
 
 def continue_conv_locked(conv_id: str, mount_dir: str, prompt: str) -> tuple[int, dict]:
@@ -2086,21 +3093,27 @@ def continue_conv_locked(conv_id: str, mount_dir: str, prompt: str) -> tuple[int
 
 
 def try_dismiss_backup_prompt_nonblocking() -> tuple[bool, dict]:
-    """非阻塞获取 dispatch.lock 后后台检查并点击备份上限卡片的「继续」。
-    若其他进程正在派发或排队中，立刻跳过本次检查，避免阻塞并发派发。
-    """
+    """以最低背景优先级非阻塞拿锁巡检备份上限卡片，并支持更高优票据 50ms 抢占强杀让锁。"""
     ensure_state_dirs()
-    with fair_lock("dismiss-backup", LOCK_PRIORITY_HIGH, wait_sec=0.0) as locked:
+    with fair_lock("dismiss-backup", LOCK_PRIORITY_BACKGROUND, wait_sec=0.0) as locked:
         if not locked:
             return False, {"ok": True, "backup_skipped": False, "lock_busy": True}
-        code, data = run_helper_json(["dismiss-backup-prompt"])
+        code, data = run_helper_json(
+            ["dismiss-backup-prompt"],
+            timeout_sec=get_helper_dismiss_backup_timeout_sec(),
+            preempt_priority=LOCK_PRIORITY_BACKGROUND,
+        )
     return (code == 0 and bool(data.get("backup_skipped"))), data
 
 
 def cmd_dismiss_backup_prompt(_args) -> int:
     ensure_state_dirs()
-    with fair_lock("dismiss-backup", LOCK_PRIORITY_HIGH):
-        code, data = run_helper_json(["dismiss-backup-prompt"])
+    with fair_lock("dismiss-backup", LOCK_PRIORITY_BACKGROUND):
+        code, data = run_helper_json(
+            ["dismiss-backup-prompt"],
+            timeout_sec=get_helper_dismiss_backup_timeout_sec(),
+            preempt_priority=LOCK_PRIORITY_BACKGROUND,
+        )
     print(json.dumps(data, ensure_ascii=False))
     return code if code != 0 else (0 if data.get("ok") else 1)
 
@@ -2179,10 +3192,13 @@ def cmd_setup_roots(args) -> int:
 
 def cmd_pool_status(_args) -> int:
     ensure_state_dirs()
-    with fair_lock("pool-status", LOCK_PRIORITY_HIGH):
-        pool = load_pool()
-        if reap_dead_pool_leases(pool):
-            save_pool(pool)
+    pool_box: dict = {}
+    def _reap_read(pool: dict):
+        changed = reap_dead_pool_leases(pool)
+        pool_box["pool"] = pool
+        return True if changed else _POOL_NO_SAVE
+    mutate_pool_locked(_reap_read, action="pool-status")
+    pool = pool_box.get("pool") or {"conversations": {}}
     convs = pool.get("conversations", {})
     if not convs:
         print("当前会话复用池为空（首次派活会自动发现已挂载父目录的空闲历史会话，或运行 prepare-pool --dir <父目录> 预建）。")
@@ -2259,17 +3275,31 @@ def cmd_pool_free(args) -> int:
 
 
 def wait_prepared_slot_idle(cid: str, max_wait_sec: float = 15.0) -> bool:
-    """当 prepare-pool-slot 未确认槽位已回复完 OK 时，补做短轮询等待其变为真正空闲。"""
+    """当 prepare-pool-slot 未确认槽位已回复完 OK 时，补做短轮询等待其变为真正空闲。
+
+    单次超时对齐 get_helper_conv_status_timeout_sec()（默认 35s），废除 else: return True 兜底；
+    遇 10/11/13/app_not_running/超时/未找到一律返回 False。
+    """
     if not cid or max_wait_sec <= 0:
         return True
     deadline = time.time() + max_wait_sec
+    single_timeout = get_helper_conv_status_timeout_sec()
     while time.time() < deadline:
-        chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=10.0)
-        if chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
-            if not chk_data.get("in_progress") and not chk_data.get("needs_attention"):
-                return True
-        else:
-            # 假 helper 或无法读取侧边栏时不无限卡住
+        chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=single_timeout)
+        if (
+            chk_code == 10
+            or chk_code == 13
+            or chk_data.get("timeout")
+            or chk_data.get("ax_ipc_degraded")
+            or _is_true_app_ax_timeout(chk_data)
+        ):
+            return False
+        unavail, _ = is_screen_or_window_unavailable(chk_data, chk_code)
+        if unavail:
+            return False
+        if chk_code != 0 or not chk_data.get("ok") or chk_data.get("conv_scan_skipped") or not chk_data.get("conv_found"):
+            return False
+        if not chk_data.get("in_progress") and not chk_data.get("needs_attention"):
             return True
         time.sleep(0.5)
     return False
@@ -2296,17 +3326,17 @@ def cmd_prepare_pool(args) -> int:
                 if cid and slot_idle_ready is False:
                     slot_idle_ready = wait_prepared_slot_idle(cid, max_wait_sec=15.0)
                 if cid:
-                    pool = load_pool()
-                    reap_dead_pool_leases(pool)
-                    pool.setdefault("conversations", {})[cid] = {
-                        "mount_dir": os.path.realpath(mount_dir),
-                        "status": "idle",
-                        "busy_pid": 0,
-                        "task_id": "",
-                        "turns": 0,
-                        "last_used_ts": time.time(),
-                    }
-                    save_pool(pool)
+                    def _add_slot(pool: dict):
+                        reap_dead_pool_leases(pool)
+                        pool.setdefault("conversations", {})[cid] = {
+                            "mount_dir": os.path.realpath(mount_dir),
+                            "status": "idle",
+                            "busy_pid": 0,
+                            "task_id": "",
+                            "turns": 0,
+                            "last_used_ts": time.time(),
+                        }
+                    mutate_pool_locked(_add_slot, action="prepare-pool-add")
                 created += 1
                 suffix = "" if slot_idle_ready is not False else "（提示：初始化回复稍慢，建议稍等几秒再派活）"
                 print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}")
@@ -2496,10 +3526,12 @@ def cmd_run(args) -> int:
         return 13
 
     leased_conv_id: str | None = None
+    wake_lease = DisplayWakeLease(owner_pid=os.getpid())
     my_pid = os.getpid()
     def handle_signal(signum, _frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        wake_lease.revoke()
         not_started = not (leased_conv_id or state.get("conv_id"))
         if signum == signal.SIGTERM and not_started:
             state["status"] = "failed"
@@ -2542,102 +3574,152 @@ def cmd_run(args) -> int:
     local_excluded_convs: set[str] = set()
     dispatch_enter_ts: float | None = None
     if target_conv_id:
-        with fair_lock("followup-dispatch", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
-            if not locked:
+        # 拆分原 followup-dispatch 双重持锁（实测 160.09s）：先短锁做 health 校验即释放，再短锁发 continue-conv
+        followup_healthy = False
+        with fair_lock("followup-health", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked_h:
+            if not locked_h:
                 code = 13
                 resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
             else:
                 if dispatch_enter_ts is None:
                     dispatch_enter_ts = time.time()
-                pool = load_pool()
-                if reap_dead_pool_leases(pool):
-                    save_pool(pool)
+                pool_box: dict = {}
+                def _fh_reap(p: dict):
+                    ch = reap_dead_pool_leases(p)
+                    pool_box["pool"] = p
+                    return True if ch else _POOL_NO_SAVE
+                mutate_pool_locked(_fh_reap, action="followup-health-reap")
+                pool = pool_box.get("pool") or {"conversations": {}}
                 restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
                 if restarted_app:
-                    pool = load_pool()
-                    if reap_dead_pool_leases(pool):
-                        save_pool(pool)
+                    def _fh_reap2(p: dict):
+                        ch = reap_dead_pool_leases(p)
+                        pool_box["pool"] = p
+                        return True if ch else _POOL_NO_SAVE
+                    mutate_pool_locked(_fh_reap2, action="followup-health-reap2")
+                    pool = pool_box.get("pool") or {"conversations": {}}
                 healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
                 if not healthy:
                     code = h_code
                     resp = {"ok": False, "code": h_code, "error": h_err, "conv_id": target_conv_id}
                     resp.update(extract_ax_lock_diagnostics(h_data))
                 else:
-                    rem_dispatch = dispatch_deadline_ts - time.time()
-                    if rem_dispatch <= 0:
-                        code = 13
-                        resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                    followup_healthy = True
+
+        if followup_healthy:
+            with fair_lock("followup-send", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked_s:
+                if not locked_s:
+                    code = 13
+                    resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                else:
+                    pool_now_box: dict = {}
+                    def _fs_reap(p: dict):
+                        ch = reap_dead_pool_leases(p)
+                        pool_now_box["pool"] = p
+                        return True if ch else _POOL_NO_SAVE
+                    mutate_pool_locked(_fs_reap, action="followup-send-reap")
+                    pool_now = pool_now_box.get("pool") or {"conversations": {}}
+                    cur_entry = (pool_now.get("conversations") or {}).get(target_conv_id)
+                    cur_bpid = int(cur_entry.get("busy_pid") or 0) if isinstance(cur_entry, dict) else 0
+                    if isinstance(cur_entry, dict) and cur_entry.get("status") == "busy" and cur_bpid and pid_alive(cur_bpid):
+                        code = EXIT_CODE_CONV_UNHEALTHY
+                        resp = {
+                            "ok": False,
+                            "code": EXIT_CODE_CONV_UNHEALTHY,
+                            "error": f"原会话 {target_conv_id} 已被其他任务占用（PID {cur_bpid}），无法追问，请改用新派",
+                            "conv_id": target_conv_id,
+                            "in_progress": True,
+                        }
                     else:
-                        target_mount = mount_dir or str(project_dir)
-                        continue_args = [
-                            "continue-conv",
-                            "--conv-id", target_conv_id,
-                            "--mount-dir", target_mount,
-                            "--prompt", prompt,
-                        ]
-                        if effective_model:
-                            continue_args += ["--model", effective_model]
-                        c_code, c_resp = run_helper_json(
-                            continue_args,
-                            timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
-                        )
-                        if c_code == 0 and c_resp.get("ok") and c_resp.get("continued"):
-                            if c_resp.get("model_tier"):
-                                state["model_tier"] = str(c_resp.get("model_tier"))
-                                state["model_readable"] = bool(c_resp.get("model_readable", True))
-                                if c_resp.get("model_changed"):
-                                    eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
-                            code = 0
-                            resp = dict(c_resp)
-                            resp["dispatch_mode"] = "followup"
-                            resp["conv_id"] = target_conv_id
-                            resp.setdefault("mount_dir", target_mount)
-                            actual_mount_now = os.path.realpath(resp.get("mount_dir") or target_mount)
-                            convs = pool.setdefault("conversations", {})
-                            prev_entry = convs.get(target_conv_id) or {}
-                            prev_turns = int(prev_entry.get("turns") or 0)
-                            convs[target_conv_id] = {
-                                "mount_dir": actual_mount_now,
-                                "status": "busy",
-                                "busy_pid": my_pid,
-                                "task_id": task_id,
-                                "turns": prev_turns + 1,
-                                "last_used_ts": time.time(),
-                                "last_done": False,
-                                "last_outcome": "running",
-                            }
-                            eff_title = conv_title or str(prev_entry.get("conv_title") or "")
-                            eff_tag = app_tag or str(prev_entry.get("app_tag") or "")
-                            if eff_title:
-                                convs[target_conv_id]["conv_title"] = eff_title
-                            if eff_tag:
-                                convs[target_conv_id]["app_tag"] = eff_tag
-                            save_pool(pool)
-                            leased_conv_id = target_conv_id
-                            if conv_title:
-                                rename_ok, rename_err = rename_conversation_best_effort(target_conv_id, conv_title)
+                        rem_dispatch = dispatch_deadline_ts - time.time()
+                        if rem_dispatch <= 0:
+                            code = 13
+                            resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                         else:
-                            if c_resp.get("timeout"):
-                                code = 13
-                                err_f = c_resp.get("error") or f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"
-                            elif c_resp.get("needs_attention"):
-                                code = EXIT_CODE_NEEDS_ATTENTION
-                                err_f = f"原会话 {target_conv_id} 处于「需要注意」(等人确认)，无法追问，请改用新派"
-                            elif c_resp.get("in_progress"):
-                                code = EXIT_CODE_CONV_UNHEALTHY
-                                err_f = f"原会话 {target_conv_id} 仍在运行中，无法追问，请改用新派"
+                            target_mount = mount_dir or str(project_dir)
+                            continue_args = [
+                                "continue-conv",
+                                "--conv-id", target_conv_id,
+                                "--mount-dir", target_mount,
+                                "--prompt", prompt,
+                            ]
+                            if effective_model:
+                                continue_args += ["--model", effective_model]
+                            c_code, c_resp = run_helper_json(
+                                continue_args,
+                                timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
+                            )
+                            if c_code == 0 and c_resp.get("ok") and c_resp.get("continued"):
+                                if c_resp.get("model_tier"):
+                                    state["model_tier"] = str(c_resp.get("model_tier"))
+                                    state["model_readable"] = bool(c_resp.get("model_readable", True))
+                                    if c_resp.get("model_changed"):
+                                        eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
+                                code = 0
+                                resp = dict(c_resp)
+                                resp["dispatch_mode"] = "followup"
+                                resp["conv_id"] = target_conv_id
+                                resp.setdefault("mount_dir", target_mount)
+                                actual_mount_now = os.path.realpath(resp.get("mount_dir") or target_mount)
+                                def _claim_followup(p: dict):
+                                    convs = p.setdefault("conversations", {})
+                                    prev_entry = convs.get(target_conv_id) or {}
+                                    prev_turns = int(prev_entry.get("turns") or 0)
+                                    convs[target_conv_id] = {
+                                        "mount_dir": actual_mount_now,
+                                        "status": "busy",
+                                        "busy_pid": my_pid,
+                                        "task_id": task_id,
+                                        "turns": prev_turns + 1,
+                                        "last_used_ts": time.time(),
+                                        "last_done": False,
+                                        "last_outcome": "running",
+                                    }
+                                    eff_title = conv_title or str(prev_entry.get("conv_title") or "")
+                                    eff_tag = app_tag or str(prev_entry.get("app_tag") or "")
+                                    if eff_title:
+                                        convs[target_conv_id]["conv_title"] = eff_title
+                                    if eff_tag:
+                                        convs[target_conv_id]["app_tag"] = eff_tag
+                                mutate_pool_locked(_claim_followup, action="followup-claim")
+                                leased_conv_id = target_conv_id
+                                if conv_title:
+                                    rename_ok, rename_err = rename_conversation_best_effort(target_conv_id, conv_title)
                             else:
-                                code = c_code if c_code != 0 else EXIT_CODE_CONV_UNHEALTHY
-                                raw_err = str(c_resp.get("error") or c_resp.get("message") or "同一对话追问失败")
-                                if "防串话护栏拦截" in raw_err or "目录标签不匹配" in raw_err:
-                                    entry = pool.get("conversations", {}).get(target_conv_id)
-                                    if isinstance(entry, dict):
-                                        entry["last_done"] = False
-                                        entry["last_outcome"] = "mount_mismatch"
-                                        save_pool(pool)
-                                err_f = f"{raw_err}，请改用新派"
-                            resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
-                            resp.update(extract_ax_lock_diagnostics(c_resp))
+                                # 优先级: 锁屏/息屏/未知态(11) > 已点击发送状态未知 MAYBE_SENT(14) > 发送前超时或 AX 熔断(13) > needs_attention/in_progress/mount_mismatch；
+                                # 亦不盲目匹配 c_code == 13，以免吞掉防串话/目录不匹配的 mount_mismatch 语义
+                                unavail_c, u_reason_c = is_screen_or_window_unavailable(c_resp, c_code)
+                                if unavail_c:
+                                    code = 11
+                                    raw_err = str(c_resp.get("error") or c_resp.get("message") or f"宿主屏幕/窗口暂不可用（{u_reason_c}）")
+                                    err_f = raw_err if u_reason_c in raw_err else f"{raw_err}（{u_reason_c}）"
+                                elif is_maybe_sent(c_resp):
+                                    code = 14
+                                    err_f = str(c_resp.get("error") or "追问点击发送后状态未知（MAYBE_SENT），请先核实原会话勿盲目重发")
+                                elif c_resp.get("timeout") or _is_true_app_ax_timeout(c_resp):
+                                    code = 13
+                                    err_f = c_resp.get("error") or f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"
+                                elif c_resp.get("needs_attention"):
+                                    code = EXIT_CODE_NEEDS_ATTENTION
+                                    err_f = f"原会话 {target_conv_id} 处于「需要注意」(等人确认)，无法追问，请改用新派"
+                                elif c_resp.get("in_progress"):
+                                    code = EXIT_CODE_CONV_UNHEALTHY
+                                    err_f = f"原会话 {target_conv_id} 仍在运行中，无法追问，请改用新派"
+                                else:
+                                    code = c_code if c_code != 0 else EXIT_CODE_CONV_UNHEALTHY
+                                    raw_err = str(c_resp.get("error") or c_resp.get("message") or "同一对话追问失败")
+                                    if "防串话护栏拦截" in raw_err or "目录标签不匹配" in raw_err:
+                                        def _mark_mismatch(p: dict):
+                                            ent = p.get("conversations", {}).get(target_conv_id)
+                                            if isinstance(ent, dict):
+                                                ent["last_done"] = False
+                                                ent["last_outcome"] = "mount_mismatch"
+                                                return True
+                                            return _POOL_NO_SAVE
+                                        mutate_pool_locked(_mark_mismatch, action="followup-mismatch")
+                                    err_f = f"{raw_err}，请改用新派"
+                                resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
+                                resp.update(extract_ax_lock_diagnostics(c_resp))
     else:
         pool_busy_retries = 0
         max_pool_busy_retries = get_max_pool_busy_retries()
@@ -2663,14 +3745,21 @@ def cmd_run(args) -> int:
                     break
                 if dispatch_enter_ts is None:
                     dispatch_enter_ts = time.time()
-                pool = load_pool()
-                if reap_dead_pool_leases(pool):
-                    save_pool(pool)
+                p_box: dict = {}
+                def _pr_reap(p: dict):
+                    ch = reap_dead_pool_leases(p)
+                    p_box["pool"] = p
+                    return True if ch else _POOL_NO_SAVE
+                mutate_pool_locked(_pr_reap, action="pool-read-reap")
+                pool = p_box.get("pool") or {"conversations": {}}
                 restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
                 if restarted_app:
-                    pool = load_pool()
-                    if reap_dead_pool_leases(pool):
-                        save_pool(pool)
+                    def _pr_reap2(p: dict):
+                        ch = reap_dead_pool_leases(p)
+                        p_box["pool"] = p
+                        return True if ch else _POOL_NO_SAVE
+                    mutate_pool_locked(_pr_reap2, action="pool-read-reap2")
+                    pool = p_box.get("pool") or {"conversations": {}}
                 pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
                 if force_new_conv:
                     pref_candidates = []
@@ -2678,6 +3767,7 @@ def cmd_run(args) -> int:
 
             # 第 2 步（分步短锁）：候选预检每次只占一把单次查询锁，查完立刻放锁让高优状态/停对话插队
             prechecked_bad: set[str] = set()
+            precheck_abort: tuple[int, dict] | None = None
             if not force_new_conv and pref_candidates:
                 checks_done = 0
                 found_healthy = False
@@ -2693,27 +3783,43 @@ def cmd_run(args) -> int:
                         if not locked_chk:
                             break
                         chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=chk_timeout)
-                        if chk_data.get("timeout"):
+                        if chk_code == 10:
+                            precheck_abort = (10, chk_data)
+                            break
+                        if _is_cold_start_allowed(chk_data):
+                            eprint("[gemini-app-run] 检测到 Gemini.app 未运行且未锁屏，跳过其余候选预检并放行冷启动派发。")
+                            break
+                        unavail, u_reason = is_screen_or_window_unavailable(chk_data, chk_code, allow_cold_start=True)
+                        if unavail:
+                            abort_data = dict(chk_data or {})
+                            abort_data.setdefault("ok", False)
+                            abort_data["code"] = 11
+                            abort_data.setdefault("error", f"宿主屏幕/窗口暂不可用（{u_reason}），中止派发")
+                            precheck_abort = (11, abort_data)
+                            break
+                        if chk_data.get("timeout") or _is_true_app_ax_timeout(chk_data):
                             prechecked_bad.add(cid)
-                            eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时。")
+                            p_note = f"（phase={chk_data.get('last_ax_phase')}）" if chk_data.get("last_ax_phase") else ""
+                            eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时或 AX 熔断{p_note}。")
                         elif (
                             chk_code == 0
                             and chk_data.get("ok")
-                            and chk_data.get("gemini_running")
-                            and not chk_data.get("conv_found")
-                            and "未能读取" not in str(chk_data.get("message") or "")
+                            and not chk_data.get("conv_scan_skipped")
+                            and not chk_data.get("ax_ipc_degraded")
                         ):
-                            prechecked_bad.add(cid)
-                            eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
-                        elif chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
-                            if chk_data.get("needs_attention"):
+                            if not chk_data.get("conv_found"):
                                 prechecked_bad.add(cid)
-                                p_now = load_pool()
-                                entry = p_now.get("conversations", {}).get(cid)
-                                if isinstance(entry, dict):
-                                    entry["last_done"] = False
-                                    entry["last_outcome"] = "needs_attention"
-                                    save_pool(p_now)
+                                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
+                            elif chk_data.get("needs_attention"):
+                                prechecked_bad.add(cid)
+                                def _mark_na(p: dict):
+                                    ent = p.get("conversations", {}).get(cid)
+                                    if isinstance(ent, dict):
+                                        ent["last_done"] = False
+                                        ent["last_outcome"] = "needs_attention"
+                                        return True
+                                    return _POOL_NO_SAVE
+                                mutate_pool_locked(_mark_na, action="precheck-mark-na")
                                 eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态为「需要注意」(等人确认)。")
                             elif chk_data.get("in_progress"):
                                 prechecked_bad.add(cid)
@@ -2721,7 +3827,13 @@ def cmd_run(args) -> int:
                             else:
                                 found_healthy = True
                         else:
-                            found_healthy = True
+                            # 废除 else: found_healthy = True 兜底放行，任何非零/异常结果一律排除候选
+                            prechecked_bad.add(cid)
+                            eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 返回非预期结果（code={chk_code}）。")
+
+            if precheck_abort is not None:
+                code, resp = precheck_abort
+                break
 
             if time.time() >= dispatch_deadline_ts:
                 code = 13
@@ -2734,14 +3846,21 @@ def cmd_run(args) -> int:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
-                pool = load_pool()
-                if reap_dead_pool_leases(pool):
-                    save_pool(pool)
+                p_box_d: dict = {}
+                def _dp_reap(p: dict):
+                    ch = reap_dead_pool_leases(p)
+                    p_box_d["pool"] = p
+                    return True if ch else _POOL_NO_SAVE
+                mutate_pool_locked(_dp_reap, action="dispatch-reap")
+                pool = p_box_d.get("pool") or {"conversations": {}}
                 restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
                 if restarted_app:
-                    pool = load_pool()
-                    if reap_dead_pool_leases(pool):
-                        save_pool(pool)
+                    def _dp_reap2(p: dict):
+                        ch = reap_dead_pool_leases(p)
+                        p_box_d["pool"] = p
+                        return True if ch else _POOL_NO_SAVE
+                    mutate_pool_locked(_dp_reap2, action="dispatch-reap2")
+                    pool = p_box_d.get("pool") or {"conversations": {}}
                 preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
                 if force_new_conv:
                     preferred_convs = []
@@ -2783,23 +3902,24 @@ def cmd_run(args) -> int:
                         cid = resp.get("conv_id") or ""
                         actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
                         if cid:
-                            convs = pool.setdefault("conversations", {})
-                            prev_turns = int((convs.get(cid) or {}).get("turns") or 0)
-                            convs[cid] = {
-                                "mount_dir": actual_mount_now,
-                                "status": "busy",
-                                "busy_pid": my_pid,
-                                "task_id": task_id,
-                                "turns": prev_turns + 1,
-                                "last_used_ts": time.time(),
-                                "last_done": False,
-                                "last_outcome": "running",
-                            }
-                            if conv_title:
-                                convs[cid]["conv_title"] = conv_title
-                            if app_tag:
-                                convs[cid]["app_tag"] = app_tag
-                            save_pool(pool)
+                            def _claim_dispatch(p: dict):
+                                convs = p.setdefault("conversations", {})
+                                prev_turns = int((convs.get(cid) or {}).get("turns") or 0)
+                                convs[cid] = {
+                                    "mount_dir": actual_mount_now,
+                                    "status": "busy",
+                                    "busy_pid": my_pid,
+                                    "task_id": task_id,
+                                    "turns": prev_turns + 1,
+                                    "last_used_ts": time.time(),
+                                    "last_done": False,
+                                    "last_outcome": "running",
+                                }
+                                if conv_title:
+                                    convs[cid]["conv_title"] = conv_title
+                                if app_tag:
+                                    convs[cid]["app_tag"] = app_tag
+                            mutate_pool_locked(_claim_dispatch, action="dispatch-claim")
                             leased_conv_id = cid
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
@@ -2807,24 +3927,31 @@ def cmd_run(args) -> int:
                         bad_cid = resp.get("conv_id") or ""
                         if bad_cid:
                             local_excluded_convs.add(bad_cid)
-                            entry = pool.get("conversations", {}).get(bad_cid)
-                            if isinstance(entry, dict):
-                                entry["last_done"] = False
-                                entry["last_outcome"] = "failed"
-                                save_pool(pool)
+                            # 整机 App AX 超时/熔断不代表候选会话自身损坏，本轮仍避让重派但不落盘拉低池权重
+                            if not _is_true_app_ax_timeout(resp):
+                                def _mark_failed(p: dict):
+                                    ent = p.get("conversations", {}).get(bad_cid)
+                                    if isinstance(ent, dict):
+                                        ent["last_done"] = False
+                                        ent["last_outcome"] = "failed"
+                                        return True
+                                    return _POOL_NO_SAVE
+                                mutate_pool_locked(_mark_failed, action="dispatch-mark-failed")
                     elif code == 13 and resp.get("invalid_convs"):
                         invalid_list = [str(c) for c in (resp.get("invalid_convs") or []) if c]
                         if invalid_list:
-                            dirty_pool = False
                             for bad_cid in invalid_list:
                                 local_excluded_convs.add(bad_cid)
-                                entry = pool.get("conversations", {}).get(bad_cid)
-                                if isinstance(entry, dict):
-                                    entry["last_done"] = False
-                                    entry["last_outcome"] = "mount_mismatch"
-                                    dirty_pool = True
-                            if dirty_pool:
-                                save_pool(pool)
+                            def _mark_invalid(p: dict):
+                                dirty_flag = False
+                                for bad_cid in invalid_list:
+                                    ent = p.get("conversations", {}).get(bad_cid)
+                                    if isinstance(ent, dict):
+                                        ent["last_done"] = False
+                                        ent["last_outcome"] = "mount_mismatch"
+                                        dirty_flag = True
+                                return True if dirty_flag else _POOL_NO_SAVE
+                            mutate_pool_locked(_mark_invalid, action="dispatch-mark-invalid")
                             eprint(f"[gemini-app-run] 已从复用候选剔除目录不匹配槽位：{', '.join(invalid_list)}")
 
             if code == 0 and resp.get("ok"):
@@ -2957,13 +4084,14 @@ def cmd_run(args) -> int:
     )
 
     backup_check_sec = get_backup_check_interval_sec()
+    current_backup_backoff_sec = backup_check_sec
     last_backup_check_ts = time.time()
     continue_check_sec = get_continue_check_interval_sec()
     conv_lost_threshold_sec = get_conv_lost_threshold_sec()
     needs_attention_fail_sec = get_needs_attention_fail_sec()
     last_continue_check_ts = time.time()
-    conv_not_found_since: float | None = None
-    needs_attention_since: float | None = None
+    last_wake_probe_ts = started_ts
+    poll_tracker = new_poll_tracker()
     lock_busy_since: float | None = None
     lock_busy_alerted = False
     lock_busy_alert_sec = get_lock_busy_alert_sec()
@@ -2990,8 +4118,10 @@ def cmd_run(args) -> int:
     last_progress_file_activity = last_checked_file_activity
     lease_last_done = False
     lease_last_outcome = "unfinished"
+    wake_lease.start(max(60.0, deadline_ts - time.time()))
     try:
         while True:
+            wake_lease.renew_if_needed(max(60.0, deadline_ts - time.time()))
             if result_path.is_file():
                 try:
                     cur_sz = result_path.stat().st_size
@@ -3055,18 +4185,29 @@ def cmd_run(args) -> int:
                     steer_msg = steer_file.read_text(encoding="utf-8", errors="replace").strip()
                 except OSError:
                     steer_msg = ""
-                consumed_name = steer_file.with_name(f"{steer_file.name}.{steered_count + 1}.done")
-                try:
-                    steer_file.replace(consumed_name)
-                except OSError:
+                # r4 P2-1 两分法：先读不移；空消息或终态失败标 .done/.failed 防循环打断，
+                # 仅首步 conv-status 因 code==11/锁忙（零 UI 副作用）失败时保留原 steer_file 待下一拍重试。
+                if not steer_msg:
+                    consumed_name = steer_file.with_name(f"{steer_file.name}.{steered_count + 1}.done")
                     try:
-                        steer_file.unlink()
+                        steer_file.replace(consumed_name)
                     except OSError:
-                        pass
-                if steer_msg:
+                        try:
+                            steer_file.unlink()
+                        except OSError:
+                            pass
+                else:
                     steer_prompt = build_steer_prompt(project_dir, actual_mount, task_id, steer_msg)
-                    ok_s, err_s, _ = steer_conv_locked(active_conv_id, actual_mount, steer_prompt)
+                    ok_s, err_s, resp_s = steer_conv_locked(active_conv_id, actual_mount, steer_prompt)
                     if ok_s:
+                        consumed_name = steer_file.with_name(f"{steer_file.name}.{steered_count + 1}.done")
+                        try:
+                            steer_file.replace(consumed_name)
+                        except OSError:
+                            try:
+                                steer_file.unlink()
+                            except OSError:
+                                pass
                         steered_count += 1
                         state["steered"] = steered_count
                         state["app_state"] = "working"
@@ -3074,8 +4215,24 @@ def cmd_run(args) -> int:
                         touch_alive_file(task_dir)
                         save_state(state_file, state)
                         eprint(f"[gemini-app-run] 任务 {task_id} 已执行第 {steered_count} 次中途插话（会话={active_conv_id}），继续等待结果...")
+                    elif isinstance(resp_s, dict) and (
+                        resp_s.get("_steer_retryable") is True
+                        or (resp_s.get("_code", resp_s.get("code")) == 11 and resp_s.get("_steer_retryable") is not False)
+                        or resp_s.get("lock_busy") is True
+                    ):
+                        s_reason = str(resp_s.get("window_unavailable_reason") or "screen_or_lock_unavailable")
+                        eprint(f"[gemini-app-run] 警告：任务 {task_id} 中途插话暂缓（code=11, {s_reason}），保留 {steer_file} 待下一拍重试：{err_s}")
                     else:
-                        eprint(f"[gemini-app-run] 警告：任务 {task_id} 中途插话失败：{err_s}")
+                        failed_name = steer_file.with_name(f"{steer_file.name}.{steered_count + 1}.failed")
+                        try:
+                            steer_file.replace(failed_name)
+                        except OSError:
+                            try:
+                                steer_file.unlink()
+                            except OSError:
+                                pass
+                        s_code = resp_s.get("_code", resp_s.get("code")) if isinstance(resp_s, dict) else "?"
+                        eprint(f"[gemini-app-run] 警告：任务 {task_id} 中途插话终态失败（code={s_code}），已归档为 {failed_name.name}：{err_s}")
 
             now = time.time()
             if now >= deadline_ts:
@@ -3125,9 +4282,15 @@ def cmd_run(args) -> int:
                 eprint(f"  期望结果路径：{result_path}")
                 return 124
 
-            if now - last_backup_check_ts >= backup_check_sec:
+            if now - last_backup_check_ts >= current_backup_backoff_sec:
                 last_backup_check_ts = now
-                skipped_late, _ = try_dismiss_backup_prompt_nonblocking()
+                b_t0 = time.monotonic()
+                skipped_late, b_data = try_dismiss_backup_prompt_nonblocking()
+                b_dur = max(0.0, time.monotonic() - b_t0)
+                if b_data.get("timeout") or b_data.get("preempted") or b_dur > 1.0:
+                    current_backup_backoff_sec = min(30.0, max(backup_check_sec * 2.0, current_backup_backoff_sec * 2.0))
+                elif not b_data.get("lock_busy"):
+                    current_backup_backoff_sec = backup_check_sec
                 if skipped_late:
                     state["backup_skipped"] = True
                     state["backup_skipped_count"] = int(state.get("backup_skipped_count", 0)) + 1
@@ -3136,14 +4299,23 @@ def cmd_run(args) -> int:
 
             if active_conv_id and now - last_continue_check_ts >= continue_check_sec:
                 last_continue_check_ts = now
-                chk_ok, chk_data = try_check_conv_status_nonblocking(active_conv_id, allow_tool=True)
-                if should_attempt_auto_restart():
-                    with fair_lock("app-restart", LOCK_PRIORITY_LOW, wait_sec=get_status_lock_wait_sec()) as r_locked:
-                        if r_locked:
-                            pool_now = load_pool()
-                            if reap_dead_pool_leases(pool_now):
-                                save_pool(pool_now)
-                            maybe_auto_restart_gemini_app_locked(pool_now, trigger="poll")
+                cur_alive_mtime_poll = 0.0
+                if alive_path.is_file():
+                    try:
+                        cur_alive_mtime_poll = alive_path.stat().st_mtime
+                    except OSError:
+                        cur_alive_mtime_poll = 0.0
+                work_file_at_pre = read_json(Path(activity_file)).get("at", 0) if activity_file else 0
+                latest_progress_ts = max(
+                    last_progress_file_activity,
+                    last_result_grow_ts,
+                    cur_alive_mtime_poll,
+                    work_file_at_pre,
+                    started_ts,
+                )
+                use_no_wake = should_poll_with_no_wake(now, latest_progress_ts, last_wake_probe_ts)
+                chk_ok, chk_data = try_check_conv_status_nonblocking(active_conv_id, allow_tool=True, no_wake=use_no_wake)
+                chk_code = int(chk_data.get("_code", chk_data.get("code", 0 if chk_ok else 13)) or 0)
                 work_file_at = read_json(Path(activity_file)).get("at", 0) if activity_file else 0
                 latest_file_activity = max(latest_task_dir_mtime(task_dir), work_file_at)
                 files_moved = latest_file_activity > last_checked_file_activity
@@ -3165,23 +4337,76 @@ def cmd_run(args) -> int:
                         state["lock_busy_alerted"] = True
                         record_lock_busy_alert(task_id, active_conv_id, lock_busy_dur)
                     save_state(state_file, state)
+                    time.sleep(min(poll_sec, max(0.2, deadline_ts - time.time())))
                     continue
+                if not use_no_wake:
+                    last_wake_probe_ts = now
                 if chk_ok:
                     lock_busy_since = None
                     lock_busy_alerted = False
                     state.pop("lock_busy", None)
                     state.pop("lock_busy_since", None)
                     state.pop("lock_busy_alerted", None)
-                if chk_ok and not chk_data.get("conv_found"):
-                    needs_attention_since = None
+
+                def _maybe_resume_and_poll_restart() -> None:
+                    wake_lease.resume_after_unlock(max(60.0, deadline_ts - time.time()))
+                    if not should_attempt_auto_restart():
+                        return
+                    # 显式无锁预判慢速阈值，避免冷却外常规轮询或并发窗口下无谓抢 app-restart .ticket 锁；
+                    # 拿锁后 maybe_auto_restart_gemini_app_locked 内仍保留二次复核防重入。
+                    last_ts_pre = float(load_app_health_state().get("last_restart_ts") or 0.0)
+                    if not evaluate_app_slow(since_ts=last_ts_pre)[0]:
+                        return
+                    with fair_lock("app-restart", LOCK_PRIORITY_LOW, wait_sec=get_status_lock_wait_sec()) as r_locked:
+                        if r_locked:
+                            r_box: dict = {}
+                            def _r_reap(p: dict):
+                                ch = reap_dead_pool_leases(p)
+                                r_box["pool"] = p
+                                return True if ch else _POOL_NO_SAVE
+                            mutate_pool_locked(_r_reap, action="poll-restart-reap")
+                            maybe_auto_restart_gemini_app_locked(r_box.get("pool") or {}, trigger="poll")
+
+                poll_kind = classify_poll_skip(chk_code, chk_data)
+                if poll_kind in ("nowake_a", "locked_or_skip_b"):
+                    apply_poll_skip_transition(poll_tracker, poll_kind, now)
+                    diag = extract_ax_lock_diagnostics(chk_data)
+                    if diag:
+                        state.update(diag)
+                    state["app_checked_at"] = checked_iso
+                    result_recent_now = last_result_grow_ts > 0.0 and (now - last_result_grow_ts) <= extend_active_window_sec
+                    dir_recent_now = latest_file_activity > started_ts and (now - latest_file_activity) <= extend_active_window_sec
+                    if chk_data.get("password_required") is True:
+                        wake_lease.suspend_for_lock()
+                        state["app_state"] = "working" if (files_moved or result_recent_now or dir_recent_now) else "paused_screen_locked"
+                    elif files_moved or result_recent_now or dir_recent_now:
+                        state["app_state"] = "working"
+                    if poll_kind == "locked_or_skip_b" and _is_true_app_ax_timeout(chk_data):
+                        _maybe_resume_and_poll_restart()
+                    save_state(state_file, state)
+                    time.sleep(min(poll_sec, max(0.2, deadline_ts - time.time())))
+                    continue
+
+                if poll_kind == "valid":
+                    _maybe_resume_and_poll_restart()
+                if poll_kind == "valid" and not chk_data.get("conv_found"):
+                    reset_poll_needs_attention(poll_tracker)
+                    poll_tracker["last_unlocked_nowake_ts"] = None
                     state.pop("needs_attention_since", None)
                     state["app_checked_at"] = checked_iso
                     state["continue_count"] = continue_count
-                    if conv_not_found_since is None:
-                        conv_not_found_since = now
-                    no_found_sec = now - conv_not_found_since
+                    poll_tracker["confirmed_not_found_hits"] += 1
+                    if poll_tracker["last_scanned_not_found_ts"] is not None:
+                        poll_tracker["confirmed_not_found_sec"] += max(0.0, now - float(poll_tracker["last_scanned_not_found_ts"]))
+                    poll_tracker["last_scanned_not_found_ts"] = now
+                    no_found_sec = float(poll_tracker["confirmed_not_found_sec"])
+                    no_found_hits = int(poll_tracker["confirmed_not_found_hits"])
                     idle_dir_sec = now - latest_file_activity
-                    if no_found_sec >= conv_lost_threshold_sec and idle_dir_sec >= conv_lost_threshold_sec:
+                    if (
+                        no_found_hits >= CONFIRMED_NOT_FOUND_MIN_HITS
+                        and no_found_sec >= conv_lost_threshold_sec
+                        and idle_dir_sec >= conv_lost_threshold_sec
+                    ):
                         state["app_state"] = "lost"
                         state["app_state_lost_at"] = checked_iso
                         state["status"] = "failed"
@@ -3189,14 +4414,15 @@ def cmd_run(args) -> int:
                         state["elapsed_sec"] = round(now - started_ts, 2)
                         lease_last_outcome = "lost"
                         eprint(
-                            f"[gemini-app-run] 警告：任务 {task_id} 会话 {active_conv_id} 连续 {fmt_duration(no_found_sec)} 未在侧边栏找到"
-                            f"且任务目录 {task_dir} 无文件变动，已记录 app_state=lost。"
+                            f"[gemini-app-run] 警告：任务 {task_id} 会话 {active_conv_id} 连续 {no_found_hits} 次有效扫描"
+                            f"（累计 {fmt_duration(no_found_sec)}）未在侧边栏找到且任务目录 {task_dir} 无文件变动，已记录 app_state=lost。"
                         )
                         save_state(state_file, state)
                         return EXIT_CODE_CONV_LOST
                     save_state(state_file, state)
-                elif chk_ok and chk_data.get("conv_found"):
-                    conv_not_found_since = None
+                elif poll_kind == "valid" and chk_data.get("conv_found"):
+                    reset_poll_not_found(poll_tracker)
+                    poll_tracker["last_unlocked_nowake_ts"] = None
                     state["app_checked_at"] = checked_iso
                     if files_moved or latest_file_activity > last_progress_file_activity or last_result_size > last_progress_result_size:
                         last_progress_file_activity = max(last_progress_file_activity, latest_file_activity)
@@ -3210,25 +4436,31 @@ def cmd_run(args) -> int:
                             no_progress_continue_count = 0
                         last_progress_file_activity = max(last_progress_file_activity, latest_file_activity)
                         last_progress_result_size = max(last_progress_result_size, last_result_size)
-                        needs_attention_since = None
+                        reset_poll_tracker_all(poll_tracker)
                         state.pop("needs_attention_since", None)
                         state["app_state"] = "working"
                         touch_alive_file(task_dir, now)
                         save_state(state_file, state)
                     elif chk_data.get("needs_attention"):
                         state["app_state"] = "needs_attention"
-                        if needs_attention_since is None:
-                            needs_attention_since = now
+                        poll_tracker["needs_attention_hits"] += 1
+                        if poll_tracker["last_scanned_needs_attn_ts"] is not None:
+                            poll_tracker["needs_attention_elapsed_sec"] += max(0.0, now - float(poll_tracker["last_scanned_needs_attn_ts"]))
+                        else:
                             state["needs_attention_since"] = checked_iso
                             eprint(
                                 f"[gemini-app-run] 警告：任务 {task_id} 会话 {active_conv_id} 处于「需要注意」(等人确认)，"
-                                f"不写 .alive 心跳，满 {fmt_duration(needs_attention_fail_sec)} 仍未完成将按失败交回。"
+                                f"不写 .alive 心跳，有效扫描累计满 {fmt_duration(needs_attention_fail_sec)} 且命中 >={NEEDS_ATTENTION_MIN_HITS} 次将按失败交回。"
                             )
+                        poll_tracker["last_scanned_needs_attn_ts"] = now
                         done_now, _ = check_result_done(result_path)
                         if done_now:
                             save_state(state_file, state)
                             continue
-                        if now - needs_attention_since >= needs_attention_fail_sec:
+                        if (
+                            int(poll_tracker["needs_attention_hits"]) >= NEEDS_ATTENTION_MIN_HITS
+                            and float(poll_tracker["needs_attention_elapsed_sec"]) >= needs_attention_fail_sec
+                        ):
                             lease_last_done = False
                             lease_last_outcome = "needs_attention"
                             state["stop_verified"] = stop_active_conversation(active_conv_id)
@@ -3245,9 +4477,8 @@ def cmd_run(args) -> int:
                             return EXIT_CODE_NEEDS_ATTENTION
                         save_state(state_file, state)
                     elif chk_data.get("in_progress"):
-                        if needs_attention_since is not None:
-                            needs_attention_since = None
-                            state.pop("needs_attention_since", None)
+                        reset_poll_tracker_all(poll_tracker)
+                        state.pop("needs_attention_since", None)
                         if no_progress_continue_count > 0:
                             no_progress_continue_count = 0
                         last_progress_file_activity = max(last_progress_file_activity, latest_file_activity)
@@ -3257,9 +4488,8 @@ def cmd_run(args) -> int:
                         state["app_state"] = "working"
                         save_state(state_file, state)
                     else:
-                        if needs_attention_since is not None:
-                            needs_attention_since = None
-                            state.pop("needs_attention_since", None)
+                        reset_poll_tracker_all(poll_tracker)
+                        state.pop("needs_attention_since", None)
                         done_now, detail_now = check_result_done(result_path)
                         if done_now:
                             save_state(state_file, state)
@@ -3279,7 +4509,10 @@ def cmd_run(args) -> int:
                                 state["backup_skipped_count"] = int(state.get("backup_skipped_count", 0)) + 1
                                 save_state(state_file, state)
                             if c_code == 0 and c_data.get("ok") and c_data.get("needs_attention"):
-                                needs_attention_since = time.time()
+                                poll_tracker["needs_attention_hits"] = 1
+                                poll_tracker["needs_attention_elapsed_sec"] = 0.0
+                                poll_tracker["last_scanned_needs_attn_ts"] = time.time()
+                                poll_tracker["last_unlocked_nowake_ts"] = None
                                 state["app_state"] = "needs_attention"
                                 state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
                                 state["needs_attention_since"] = state["app_checked_at"]
@@ -3364,8 +4597,7 @@ def cmd_run(args) -> int:
                                             continue_send_fail_count = 0
                                             continue_count = 0
                                             no_progress_continue_count = 0
-                                            needs_attention_since = None
-                                            conv_not_found_since = None
+                                            reset_poll_tracker_all(poll_tracker)
                                             state.pop("needs_attention_since", None)
                                             touch_alive_file(task_dir, time.time())
                                             state["conv_id"] = active_conv_id
@@ -3433,9 +4665,12 @@ def cmd_run(args) -> int:
                                     )
                                     continue
                                 if final_chk_data.get("needs_attention"):
-                                    if needs_attention_since is None:
-                                        needs_attention_since = time.time()
+                                    if poll_tracker["last_scanned_needs_attn_ts"] is None:
+                                        poll_tracker["needs_attention_hits"] = 1
+                                        poll_tracker["needs_attention_elapsed_sec"] = 0.0
+                                        poll_tracker["last_scanned_needs_attn_ts"] = time.time()
                                         state["needs_attention_since"] = datetime.datetime.now().isoformat(timespec="seconds")
+                                    poll_tracker["last_unlocked_nowake_ts"] = None
                                     state["app_state"] = "needs_attention"
                                     state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
                                     save_state(state_file, state)
@@ -3463,9 +4698,10 @@ def cmd_run(args) -> int:
                             eprint(f"  期望结果路径：{result_path}")
                             return EXIT_CODE_CONTINUE_EXHAUSTED
 
-            sleep_for = min(poll_sec, max(0.2, deadline_ts - now))
+            sleep_for = min(poll_sec, max(0.2, deadline_ts - time.time()))
             time.sleep(sleep_for)
     finally:
+        wake_lease.revoke()
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
 
 
