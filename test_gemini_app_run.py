@@ -3685,7 +3685,7 @@ function run(argv) {
         self.assertEqual(proc.returncode, 0, proc.stderr)
         resps = [json.loads(ln) for ln in proc.stdout.strip().splitlines()]
         tools = resps[1]["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["dispatch", "followup", "status"])
+        self.assertEqual([t["name"] for t in tools], ["dispatch", "followup", "status", "release_slot"])
         for t in tools:
             if t["name"] in ("dispatch", "followup"):
                 self.assertIn("model", t["inputSchema"]["properties"])
