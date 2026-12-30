@@ -74,6 +74,7 @@ meta = {
     "pid": os.getpid(),
     "status": "running",
     "conv_id": "conv.mock.123",
+    "conv_title": "mock-confirmed-title",
     "slot_key": slot_key_val,
     "dir": os.environ["TEST_WORK_DIR"],
     "result_path": str(res_file),
@@ -140,6 +141,22 @@ class McpServerTests(unittest.TestCase):
         lines = Path(mcp_server.__file__).read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(lines), 598, f"mcp_server.py 行数超硬限 598：{len(lines)}")
 
+    def test_lookup_confirmed_conv_title_handles_malformed_pool_json(self) -> None:
+        pool_path = self.state_dir / "conv_pool.json"
+        for payload in (
+            '{"conversations": null}',
+            '{"conversations": ["not-a-dict"]}',
+            '{"conversations": {"c_1": null}}',
+            '{"conversations": {"c_1": "bad"}}',
+            '[1, 2, 3]',
+            '"just-a-string"',
+            '{broken json',
+        ):
+            pool_path.write_text(payload, encoding="utf-8")
+            self.assertEqual(mcp_server._lookup_confirmed_conv_title({}, "c_1"), "", payload)
+            self.assertEqual(mcp_server._lookup_confirmed_conv_title({"conv_title": "meta-ok"}, "c_1"), "meta-ok", payload)
+            self.assertEqual(mcp_server._lookup_confirmed_conv_title(None, "c_1"), "", payload)  # type: ignore[arg-type]
+
     def test_dispatch_slot_key_and_allow_folder_menu_validation(self) -> None:
         ok_resp = mcp_server.handle_request({
             "jsonrpc": "2.0", "id": 31, "method": "tools/call",
@@ -197,6 +214,7 @@ class McpServerTests(unittest.TestCase):
         data = json.loads(res["content"][0]["text"])
         self.assertEqual(data["status"], "done")
         self.assertEqual(data["conv_id"], "conv.mock.123")
+        self.assertEqual(data["conv_title"], "mock-confirmed-title")
         self.assertIn("Mock OK", data["result"])
 
     def test_sync_wait_seconds_hands_off_without_killing(self) -> None:
@@ -204,11 +222,13 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(res.get("isError"))
         data = json.loads(res["content"][0]["text"])
         self.assertEqual(data["status"], "running")
+        self.assertEqual(data["conv_title"], "mock-confirmed-title")
         self.assertTrue(data["task_id"].startswith("T-"))
 
         time.sleep(1.8)
         st = json.loads(mcp_server._run_status(task_id=data["task_id"])["content"][0]["text"])
         self.assertEqual(st["status"], "done")
+        self.assertEqual(st["conv_title"], "mock-confirmed-title")
         self.assertIn("Mock OK", st["result"])
 
     def test_background_dispatch_and_status_lookup(self) -> None:

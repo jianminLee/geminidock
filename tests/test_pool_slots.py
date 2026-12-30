@@ -408,7 +408,7 @@ class PoolSlotsEndToEndTests(unittest.TestCase):
 
     def _env(self, extra: Optional[dict[str, str]] = None) -> dict[str, str]:
         env = os.environ.copy()
-        env.update({"GEMINI_APP_RUN_STATE_DIR": str(self.state_dir), "GEMINI_APP_RUN_HELPER_BIN": str(self.helper), "FAKE_LOG": str(self.log_file), "FAKE_STATE_DIR": str(self.state_dir), "FAKE_CONNECTED": json.dumps([str(self.mount_a), str(self.mount_b)]), "GEMINI_APP_RUN_RESERVE_SEC": "0", "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.1", "GEMINI_APP_MAX_POOL_BUSY_RETRIES": "1"})
+        env.update({"GEMINI_APP_RUN_STATE_DIR": str(self.state_dir), "GEMINI_APP_RUN_HELPER_BIN": str(self.helper), "FAKE_LOG": str(self.log_file), "FAKE_STATE_DIR": str(self.state_dir), "FAKE_CONNECTED": json.dumps([str(self.mount_a), str(self.mount_b)]), "GEMINI_APP_RUN_RESERVE_SEC": "0", "GEMINI_APP_RUN_REFILL_LOW_WATERMARK": "0", "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.1", "GEMINI_APP_MAX_POOL_BUSY_RETRIES": "1"})
         if extra: env.update(extra)
         return env
 

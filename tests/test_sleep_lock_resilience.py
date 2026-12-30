@@ -28,6 +28,7 @@ def _load_gar(module_name: str, state_dir: Path, helper_bin: Path | None = None)
     env_patch = {
         "GEMINI_APP_RUN_STATE_DIR": str(state_dir),
         "GEMINI_APP_RUN_DISABLE_AUTO_RESTART": "1",
+        "GEMINI_APP_RUN_REFILL_LOW_WATERMARK": "0",
     }
     if helper_bin is not None:
         env_patch["GEMINI_APP_RUN_HELPER_BIN"] = str(helper_bin)
@@ -349,8 +350,8 @@ class SleepLockResilienceTest(unittest.TestCase):
                 lambda p: p.__setitem__(
                     "conversations",
                     {
-                        "c_hist_1": {"mount_dir": str(self.proj_dir), "status": "idle", "busy_pid": 0, "turns": 1, "last_done": True, "last_outcome": "done"},
-                        "c_hist_2": {"mount_dir": str(self.proj_dir), "status": "idle", "busy_pid": 0, "turns": 1, "last_done": True, "last_outcome": "done"},
+                        "c_hist_1": {"mount_dir": str(self.proj_dir), "status": "idle", "busy_pid": 0, "turns": 0, "last_done": True, "last_outcome": "done"},
+                        "c_hist_2": {"mount_dir": str(self.proj_dir), "status": "idle", "busy_pid": 0, "turns": 0, "last_done": True, "last_outcome": "done"},
                     },
                 )
             )
@@ -1401,7 +1402,7 @@ class SleepLockResilienceTest(unittest.TestCase):
                     "conv_id": "c_stale",
                     "mount_dir": str(self.proj_dir),
                     "status": "idle",
-                    "turns": 1,
+                    "turns": 0,
                     "last_used_ts": now_ts,
                     "last_done": True,
                 }

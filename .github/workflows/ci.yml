@@ -66,5 +66,5 @@ jobs:
 
       - name: Run unit test suite
         run: |
-          /usr/bin/python3 -m unittest test_colab_mcp_bridge.py tests/test_pool_slots.py
-          python3 -m unittest test_gemini_app_run.py test_mcp_server.py tests/test_pool_slots.py
+          /usr/bin/python3 -m unittest test_colab_mcp_bridge.py tests/test_pool_slots.py tests/test_slot_naming.py tests/test_pool_refill.py
+          python3 -m unittest test_gemini_app_run.py test_mcp_server.py tests/test_pool_slots.py tests/test_slot_naming.py tests/test_pool_refill.py

@@ -47,7 +47,6 @@ let kBackupPromptPostDispatchWaitSec: Double = 1.5 // 依据: 派发后短窗检
 let kSkipPostWaitSettleUs: UInt32 = 150_000 // 依据: 12-11 并发锁优化，--skip-post-wait 模式下点击发送后仅等待 150ms 让 SwiftUI 接收点击即放锁，其余等生成开始与晚弹备份卡片移到锁外轮询阶段处理
 let kSkipPostWaitQuickVerifySec: Double = 0.3 // 依据: 12-11 并发锁优化，--skip-post-wait 模式下锁内快速确认窗口上限 0.3s，不阻塞后续高优状态查询与停对话
 let kBackupPromptDismissWaitSec: Double = 2.0 // 依据: 后台 AXPress「继续」后等待备份上限卡片消失确认; 实测: AXPress 后 SwiftUI 卡片 0.2-0.5s 移除; 未验证: 高负载极限刷新耗时
-let kMaxReuseScanCandidates = 15 // 依据: 侧边栏复用扫描候选上限,平衡冷启动发现成功率与派发耗时; 实测: 15 条以内扫描 <2s; 未验证: 超长历史列表场景
 let kSidebarToggleTimeoutSec: Double = 1.5 // 依据: 侧边栏折叠时后台按 sidebar_toggle 等待会话列表出现; 实测: 0.2-0.4s 展开; 未验证: 高负载极限耗时
 let kConvSwitchTimeoutSec: Double = 1.5 // 依据: 侧边栏 AXPress 切换会话后等待输入区与挂载标签就绪; 实测: 0.25-0.5s 渲染完成; 未验证: 长对话渲染上限
 let kSidebarScrollParentMaxHops = 12 // 依据: 从 sidebar.conversation 按钮沿 AXParent 向上找侧栏 AXScrollArea 的最大层数; 未验证: 大版本嵌套加深时需调大
@@ -313,6 +312,7 @@ func reconcileResultOnAXCircuitBreak(
             continued: (cmd == "continue-conv") ? false : out.continued,
             stopped: (cmd == "stop-conv" || cmd == "click-stop") ? false : out.stopped,
             renamed: (cmd == "rename-conv") ? false : out.renamed,
+            dispatchMode: out.dispatch_mode,
             stepTimingsMs: out.step_timings_ms,
             lastPhase: out.last_ax_phase ?? currentPhase,
             timeoutCount: out.last_ax_timeout_count ?? (totalTimeouts > 0 ? totalTimeouts : nil)
@@ -2047,6 +2047,7 @@ func makeAXCircuitBreakResult(
     continued: Bool? = nil,
     stopped: Bool? = nil,
     renamed: Bool? = nil,
+    dispatchMode: String? = nil,
     stepTimingsMs: [String: Double]? = nil,
     lastPhase: String? = nil,
     timeoutCount: Int? = nil
@@ -2059,6 +2060,7 @@ func makeAXCircuitBreakResult(
         mount_dir: mountDir,
         gemini_running: geminiRunning,
         conv_id: convId,
+        dispatch_mode: dispatchMode,
         conv_found: false,
         conv_scan_skipped: true,
         in_progress: inProgress,
@@ -2699,13 +2701,24 @@ struct ReuseSelectionOutcome {
     var error: String?
 }
 
-/// 纯零弹窗复用已挂载指定父目录的空闲会话：只做 AXPress 侧边栏切换与 AX 校验，绝不触发 ConnectedFolderNSMenu。
+/// 纯零弹窗复用已挂载指定父目录的空闲会话：仅尝试已登记候选，不做侧边栏盲扫，绝不触发 ConnectedFolderNSMenu。
 func selectReusableMountedConversation(
     _ axApp: AXUIElement,
     mountCanonical: String,
     preferredConvIds: [String],
     excludedConvIds: Set<String>
 ) -> ReuseSelectionOutcome {
+    let effectivePreferred = preferredConvIds.filter { !excludedConvIds.contains($0) }
+    if effectivePreferred.isEmpty {
+        return ReuseSelectionOutcome(
+            ok: false,
+            convId: nil,
+            skippedBusyCount: 0,
+            preferredBusyCount: 0,
+            invalidRegisteredConvIds: [],
+            error: "未提供可复用的已登记空闲会话，已跳过侧边栏盲扫"
+        )
+    }
     guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
         return ReuseSelectionOutcome(
             ok: false,
@@ -2726,39 +2739,20 @@ func selectReusableMountedConversation(
     var skippedBusy = 0
     var preferredBusy = 0
     var invalidRegistered: [String] = []
-    var orderedCandidates: [(item: SidebarConvItem, registered: Bool)] = []
+    var orderedCandidates: [SidebarConvItem] = []
     var seen: Set<String> = []
 
-    // 1. 优先尝试池中已登记、空闲且轮数最少的会话
-    for cid in preferredConvIds {
-        if excludedConvIds.contains(cid) {
-            continue
-        }
+    // 仅尝试池中已登记、空闲且干净的候选会话（禁止侧边栏未登记盲扫）
+    for cid in effectivePreferred {
+        if seen.contains(cid) { continue }
         guard let it = byId[cid] else { continue }
         if isSidebarItemBusyOrNeedsAttention(it.desc) {
             skippedBusy += 1
             preferredBusy += 1
             continue
         }
-        orderedCandidates.append((it, true))
+        orderedCandidates.append(it)
         seen.insert(cid)
-    }
-
-    // 2. 其次扫描侧边栏其他未排除的空闲自动化会话（仅限最多 kMaxReuseScanCandidates 条）
-    var extraCount = 0
-    for it in allItems {
-        if seen.contains(it.id) { continue }
-        if excludedConvIds.contains(it.id) {
-            continue
-        }
-        if isSidebarItemBusyOrNeedsAttention(it.desc) {
-            skippedBusy += 1
-            continue
-        }
-        orderedCandidates.append((it, false))
-        seen.insert(it.id)
-        extraCount += 1
-        if extraCount >= kMaxReuseScanCandidates { break }
     }
 
     for cand in orderedCandidates {
@@ -2766,20 +2760,20 @@ func selectReusableMountedConversation(
         guard let wNow = getMainWindow(axApp),
               let btnNow = axFind(wNow, maxDepth: 16, pred: {
                   axString($0, kAXRoleAttribute) == "AXButton" &&
-                  axString($0, "AXIdentifier") == cand.item.id
+                  axString($0, "AXIdentifier") == cand.id
               }) else {
             continue
         }
         if isSidebarItemBusyOrNeedsAttention(axString(btnNow, kAXDescriptionAttribute)) {
             skippedBusy += 1
-            if cand.registered { preferredBusy += 1 }
+            preferredBusy += 1
             continue
         }
         let pressErr = axPress(btnNow)
         if pressErr != .success {
             let alreadySelected = isSidebarConversationAlreadySelected(
                 btnNow,
-                convId: cand.item.id,
+                convId: cand.id,
                 window: wNow,
                 mountCanonical: mountCanonical,
                 allConnected: allConnected
@@ -2790,7 +2784,7 @@ func selectReusableMountedConversation(
         let settled = waitUntil(timeoutSec: kConvSwitchTimeoutSec, intervalMs: 60) {
             guard let w2 = getMainWindow(axApp),
                   findComposerTextArea(w2) != nil else { return false }
-            if let curBtn = findSidebarConversationById(w2, convId: cand.item.id) {
+            if let curBtn = findSidebarConversationById(w2, convId: cand.id) {
                 let st = isElementOrRowSelected(curBtn.element)
                 return st.btnSelected || st.btnValueSelected || st.parentRowSelected
             }
@@ -2802,34 +2796,20 @@ func selectReusableMountedConversation(
         guard let wCheck = getMainWindow(axApp) else { continue }
         if !isConversationIdleAndReady(wCheck) {
             skippedBusy += 1
-            if cand.registered { preferredBusy += 1 }
+            preferredBusy += 1
             continue
         }
-        if cand.registered {
-            if hasExactFolderChip(wCheck, expectedName: mountBase) {
-                return ReuseSelectionOutcome(
-                    ok: true,
-                    convId: cand.item.id,
-                    skippedBusyCount: skippedBusy,
-                    preferredBusyCount: preferredBusy,
-                    invalidRegisteredConvIds: invalidRegistered,
-                    error: nil
-                )
-            }
-            invalidRegistered.append(cand.item.id)
-        } else {
-            if conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) &&
-               conversationBodyHasMountPath(wCheck, mountCanonical: mountCanonical) {
-                return ReuseSelectionOutcome(
-                    ok: true,
-                    convId: cand.item.id,
-                    skippedBusyCount: skippedBusy,
-                    preferredBusyCount: preferredBusy,
-                    invalidRegisteredConvIds: invalidRegistered,
-                    error: nil
-                )
-            }
+        if hasExactFolderChip(wCheck, expectedName: mountBase) {
+            return ReuseSelectionOutcome(
+                ok: true,
+                convId: cand.id,
+                skippedBusyCount: skippedBusy,
+                preferredBusyCount: preferredBusy,
+                invalidRegisteredConvIds: invalidRegistered,
+                error: nil
+            )
         }
+        invalidRegistered.append(cand.id)
     }
 
     let invalidHint = invalidRegistered.isEmpty ? "" : "，已登记槽位目录不匹配 \(invalidRegistered.count) 个"
@@ -4683,7 +4663,12 @@ if cmd == "self-test-sleep-suite" {
         let rBackup = reconcileResultOnAXCircuitBreak(backupOk, cmd: "dismiss-backup-prompt", circuitBroken: true, readSnapshot: { unlockedSnap }, currentPhase: "scan_backup_card", totalTimeouts: 3)
         let backupPreserved = rBackup.ok && rBackup.code == 0
 
-        assertCheck("T18_post_sidebar_circuit_break_and_emit_reconcile", fakeOkAllGood && midLockOk && maybeOk && sentPreserved && backupPreserved, "fakeOk=\(fakeOkAllGood),midLock=\(midLockOk),maybe=\(maybeOk),sent=\(sentPreserved),backup=\(backupPreserved)")
+        // reconcileResultOnAXCircuitBreak 透传 dispatch_mode
+        let modeFake = JSONResult(ok: true, code: 0, message: "mode", conv_id: "c-t18", dispatch_mode: "reuse_failed")
+        let rMode = reconcileResultOnAXCircuitBreak(modeFake, cmd: "dispatch", circuitBroken: true, readSnapshot: { unlockedSnap }, currentPhase: "ax_scan", totalTimeouts: 3)
+        let modePassthrough = !rMode.ok && rMode.code == 13 && rMode.dispatch_mode == "reuse_failed"
+
+        assertCheck("T18_post_sidebar_circuit_break_and_emit_reconcile", fakeOkAllGood && midLockOk && maybeOk && sentPreserved && backupPreserved && modePassthrough, "fakeOk=\(fakeOkAllGood),midLock=\(midLockOk),maybe=\(maybeOk),sent=\(sentPreserved),backup=\(backupPreserved),mode=\(modePassthrough)")
     }
 
     let allPassed = checks.allSatisfy { $0.ok }
@@ -5228,13 +5213,26 @@ if cmd == "dispatch" {
     var dispatchMode = "reuse"
     var folderMode = (resolvedMount == absDir) ? "exact" : "parent"
 
-    // 默认走纯零弹窗复用已挂载目录的空闲会话，不触发 ConnectedFolderNSMenu
-    let reuse = selectReusableMountedConversation(
-        axApp,
-        mountCanonical: resolvedMount,
-        preferredConvIds: preferredConvIds,
-        excludedConvIds: excludedConvIds
-    )
+    // 默认仅复用池中已登记的干净空闲槽位；候选为空直接跳过侧边栏扫描
+    let effectivePreferred = preferredConvIds.filter { !excludedConvIds.contains($0) }
+    let reuse: ReuseSelectionOutcome
+    if effectivePreferred.isEmpty {
+        reuse = ReuseSelectionOutcome(
+            ok: false,
+            convId: nil,
+            skippedBusyCount: 0,
+            preferredBusyCount: 0,
+            invalidRegisteredConvIds: [],
+            error: "未找到可复用的干净空闲槽位"
+        )
+    } else {
+        reuse = selectReusableMountedConversation(
+            axApp,
+            mountCanonical: resolvedMount,
+            preferredConvIds: effectivePreferred,
+            excludedConvIds: excludedConvIds
+        )
+    }
     if gAXCircuitBroken {
         let snap = readScreenLockSleepSnapshot(targetPID: app.processIdentifier)
         emitAndExit(makeAXCircuitBreakResult(snap: snap, message: "AX IPC 连续超时熔断，复用会话扫描中止", mountDir: resolvedMount, geminiRunning: true, lastPhase: gPhaseTracker.currentPhase, timeoutCount: gAXTotalCannotComplete))
@@ -5267,9 +5265,8 @@ if cmd == "dispatch" {
             ))
         }
         let conn = connectFolderViaMenu(axApp, targetDir: absDir, preferredMountDir: resolvedMount)
-        // 文件夹菜单选完即刻恢复桌面，再在后台写入提示词并发送，把窗口/焦点打断压到最低
-        let r = ensureRestored()
         if !conn.ok {
+            let r = ensureRestored()
             emitAndExit(JSONResult(
                 ok: false,
                 code: 13,
@@ -5287,6 +5284,37 @@ if cmd == "dispatch" {
         }
         folderMode = conn.mode
         dispatchMode = "new_menu"
+        var newFinalModel = readCurrentModelName(axApp) ?? ""
+        var newModelChanged = false
+        if !targetModel.isEmpty {
+            let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+            newFinalModel = mRes.currentModel
+            newModelChanged = mRes.changed
+            if !mRes.ok {
+                let r = ensureRestored()
+                emitAndExit(JSONResult(
+                    ok: false,
+                    code: 14,
+                    error: mRes.error ?? "切换模型失败",
+                    folder_mode: folderMode,
+                    mount_dir: conn.mountDir,
+                    target_dir: absDir,
+                    foreground_sec: 0.0,
+                    prev_app: snapshot.prevAppName,
+                    dispatch_mode: dispatchMode,
+                    desktop_restored: r.restored,
+                    gemini_prev_state: snapshot.geminiPrevState,
+                    restore_steps: r.steps,
+                    restore_sec: r.elapsedSec,
+                    model_tier: newFinalModel,
+                    model_readable: !newFinalModel.isEmpty,
+                    model_changed: false,
+                    available_models: mRes.availableModels.isEmpty ? nil : mRes.availableModels
+                ))
+            }
+        }
+        // 文件夹菜单与模型选完即刻恢复桌面，再在后台写入提示词并发送，把窗口/焦点打断压到最低
+        let r = ensureRestored()
         let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
         if !sent.ok {
             emitAndExit(JSONResult(
@@ -5303,7 +5331,10 @@ if cmd == "dispatch" {
                 desktop_restored: r.restored,
                 gemini_prev_state: snapshot.geminiPrevState,
                 restore_steps: r.steps,
-                restore_sec: r.elapsedSec
+                restore_sec: r.elapsedSec,
+                model_tier: newFinalModel,
+                model_readable: !newFinalModel.isEmpty,
+                model_changed: newModelChanged
             ))
         }
         var newCid = ""
@@ -5332,11 +5363,14 @@ if cmd == "dispatch" {
             desktop_restored: r.restored,
             gemini_prev_state: snapshot.geminiPrevState,
             restore_steps: r.steps,
-            restore_sec: r.elapsedSec
+            restore_sec: r.elapsedSec,
+            model_tier: newFinalModel,
+            model_readable: !newFinalModel.isEmpty,
+            model_changed: newModelChanged
         ))
     } else {
         // 仅当目标目录的已登记槽位真实忙碌时才标 pool_all_busy=true，避免因无关会话或坏槽位触发上层循环重扫
-        let allBusy = !preferredConvIds.isEmpty && reuse.preferredBusyCount > 0
+        let allBusy = !effectivePreferred.isEmpty && reuse.preferredBusyCount > 0
         emitAndExit(JSONResult(
             ok: false,
             code: 13,

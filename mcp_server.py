@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -54,7 +55,7 @@ def _next_stamp() -> str:
     return f"{int(time.time())}-{os.getpid()}-{seq}-{uuid.uuid4().hex[:8]}"
 
 
-def _reap_detached_proc(proc: subprocess.Popen, out_path: Path | None = None) -> None:
+def _reap_detached_proc(proc: subprocess.Popen, out_path: Optional[Path] = None) -> None:
     """Wait on detached background child in a daemon thread so no zombie (<defunct>) accumulates."""
     try:
         proc.wait()
@@ -143,7 +144,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["release", "retire"], "description": "release 归还共享池（脏/超限自动升 retire），retire 摘池记入墓碑", "default": "release"},
+                "action": {"type": "string", "enum": ["release", "retire"], "description": "release 归还共享池（已用/脏/超限自动升 retire），retire 摘池记入墓碑", "default": "release"},
                 "slot_key": {"type": "string", "description": "可选：目标专属槽键（与 conv_id 至少传其一）"},
                 "conv_id": {"type": "string", "description": "可选：目标会话 ID（与 slot_key 至少传其一，双传须一致）"},
             },
@@ -252,6 +253,18 @@ def _parse_strict_bool(args: dict, key: str, default: bool = False) -> bool:
     return val
 
 
+def _lookup_confirmed_conv_title(task_meta: dict, conv_id: str) -> str:
+    t = str(task_meta.get("conv_title") or "").strip() if isinstance(task_meta, dict) else ""
+    if t:
+        return t
+    if conv_id:
+        convs = _read_json_safe(STATE_DIR / "conv_pool.json").get("conversations")
+        ent = convs.get(conv_id) if isinstance(convs, dict) else None
+        if isinstance(ent, dict):
+            return str(ent.get("conv_title") or "").strip()
+    return ""
+
+
 def _build_running_payload(pid: int, task_meta: dict, conv_id: str, log_path: Path, reason: str, slot_key: str = "") -> dict:
     found_cid = conv_id or str(task_meta.get("conv_id") or "")
     result_path = str(task_meta.get("result_path") or "")
@@ -260,6 +273,7 @@ def _build_running_payload(pid: int, task_meta: dict, conv_id: str, log_path: Pa
         "pid": pid,
         "task_id": str(task_meta.get("task_id") or ""),
         "conv_id": found_cid,
+        "conv_title": _lookup_confirmed_conv_title(task_meta, found_cid),
         "slot_key": slot_key or str(task_meta.get("slot_key") or ""),
         "result_path": result_path,
         "log_path": str(log_path),
@@ -313,7 +327,7 @@ def _run_dispatch(
 
     effective_wait = BACKGROUND_PROBE_SECONDS if background else min(max(0.1, float(wait_seconds)), MAX_SYNC_WAIT_SECONDS)
     deadline = time.monotonic() + effective_wait
-    rc: int | None = None
+    rc: Optional[int] = None
     while True:
         rc = proc.poll()
         if rc is not None:
@@ -378,6 +392,7 @@ def _run_dispatch(
         "task_id": str(task_meta.get("task_id") or ""),
         "result_path": result_path,
         "conv_id": found_cid,
+        "conv_title": _lookup_confirmed_conv_title(task_meta, found_cid),
         "slot_key": slot_key or str(task_meta.get("slot_key") or ""),
         "result": result_text,
     }
@@ -433,6 +448,7 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
             "task_id": str(meta.get("task_id") or tid),
             "status": status_val,
             "conv_id": meta.get("conv_id") or "",
+            "conv_title": _lookup_confirmed_conv_title(meta, str(meta.get("conv_id") or "")),
             "slot_key": str(meta.get("slot_key") or ""),
             "dir": meta.get("dir") or "",
             "pid": meta.get("pid"),
@@ -472,7 +488,7 @@ def _run_release_slot(action: str, slot_key: str = "", conv_id: str = "") -> dic
     return {"isError": proc.returncode != 0, "content": [{"type": "text", "text": text or json.dumps({"ok": False, "code": proc.returncode}, ensure_ascii=False)}]}
 
 
-def handle_request(req: dict) -> dict | None:
+def handle_request(req: dict) -> Optional[dict]:
     method = req.get("method")
     req_id = req.get("id")
     params = req.get("params") or {}

@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import contextlib, copy, dataclasses, fcntl, json, math, os, re, stat, threading, time, unicodedata, uuid
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Optional, Union
+
+import slot_naming
 
 DEFAULT_MAX_TURNS_PER_CONV = 12
-DEFAULT_MAX_IDLE_PER_MOUNT = 3
+DEFAULT_MAX_IDLE_PER_MOUNT = 12
+DEFAULT_MAX_USED_IDLE_PER_MOUNT = 8
 MIN_IDLE_PER_MOUNT = 1
 DEFAULT_MAX_DEDICATED_IDLE_PER_MOUNT = 16
 MAX_TOTAL_ACTIVE_CONVS = 50
@@ -25,7 +28,7 @@ _CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
 # 共享哨兵与重入状态，供 gemini-app-run 以对象别名绑定确保单测 patch 与信号重入一致
 POOL_NO_SAVE = object()
 LOCK_DEPTH: dict[str, int] = {"pool": 0}
-DEFERRED_RELEASES: list[tuple[str, int, bool | None, str]] = []
+DEFERRED_RELEASES: list[tuple[str, int, Optional[bool], str]] = []
 
 class SlotBusyConflictError(RuntimeError):
     def __init__(self, slot_key: str, conv_id: str, busy_pid: int) -> None:
@@ -81,12 +84,13 @@ def _env_num(name: str, default: Any, cast: Callable[[str], Any], min_val: float
     return default
 
 def get_max_turns_per_conv() -> int: return int(_env_num("GEMINI_APP_RUN_MAX_TURNS_PER_CONV", DEFAULT_MAX_TURNS_PER_CONV, int, 1, allow_zero=True))
-def get_max_idle_per_mount() -> int: return int(_env_num("GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT", DEFAULT_MAX_IDLE_PER_MOUNT, int, MIN_IDLE_PER_MOUNT, clamp=True))
+def get_max_idle_per_mount() -> int:
+    return int(_env_num("GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT", DEFAULT_MAX_IDLE_PER_MOUNT, int, MIN_IDLE_PER_MOUNT, clamp=True)) if os.environ.get("GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT", "").strip() else max(DEFAULT_MAX_IDLE_PER_MOUNT, int(_env_num("GEMINI_APP_RUN_REFILL_TARGET_IDLE", 10, int, 1)))
 def get_max_dedicated_idle_per_mount() -> int: return int(_env_num("GEMINI_APP_RUN_MAX_DEDICATED_IDLE_PER_MOUNT", DEFAULT_MAX_DEDICATED_IDLE_PER_MOUNT, int, 1))
 def get_slot_ttl_sec() -> float: return float(_env_num("GEMINI_APP_RUN_SLOT_TTL_SEC", DEFAULT_SLOT_TTL_SEC, float, 0.1))
 def get_salvage_window_sec() -> float: return float(_env_num("GEMINI_APP_RUN_SALVAGE_WINDOW_SEC", DEFAULT_SALVAGE_WINDOW_SEC, float, 0.1))
 def effective_thresholds() -> dict[str, Any]: return {"max_turns_per_conv": get_max_turns_per_conv(), "max_dedicated_idle_per_mount": get_max_dedicated_idle_per_mount(), "slot_ttl_sec": get_slot_ttl_sec(), "salvage_window_sec": get_salvage_window_sec()}
-def canonical_mount_dir(path: str | Path | None) -> str: return unicodedata.normalize("NFC", os.path.realpath(str(path))) if path else ""
+def canonical_mount_dir(path: Optional[Union[str, Path]]) -> str: return unicodedata.normalize("NFC", os.path.realpath(str(path))) if path else ""
 
 def validate_slot_key(raw: Any) -> str:
     if raw is None:
@@ -152,12 +156,12 @@ def atomic_write_pool_json(pool_file: Path, pool: dict[str, Any], *, replace_fn:
             os.unlink(str(tmp_path))
         raise
 
-def save_pool_unlocked(pool_file: Path, pool: dict[str, Any], *, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, replace_fn: Callable[[Any, Any], Any] = os.replace, max_idle_per_mount: int | None = None, max_dedicated_idle_per_mount: int | None = None, now: float | None = None) -> None:
+def save_pool_unlocked(pool_file: Path, pool: dict[str, Any], *, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, replace_fn: Callable[[Any, Any], Any] = os.replace, max_idle_per_mount: Optional[int] = None, max_dedicated_idle_per_mount: Optional[int] = None, now: Optional[float] = None) -> None:
     ensure_pool_shape(pool)
     prune_idle_pool_entries(pool, max_idle_per_mount=max_idle_per_mount, max_dedicated_idle_per_mount=max_dedicated_idle_per_mount, now=now, pid_alive_fn=pid_alive_fn)
     atomic_write_pool_json(pool_file, pool, replace_fn=replace_fn)
 
-def _flush_deferred(load_fn: Callable[[], dict[str, Any]], save_fn: Callable[[dict[str, Any]], None], reserve_sec_fn: Callable[[], float] | None) -> None:
+def _flush_deferred(load_fn: Callable[[], dict[str, Any]], save_fn: Callable[[dict[str, Any]], None], reserve_sec_fn: Optional[Callable[[], float]]) -> None:
     pending = list(DEFERRED_RELEASES)
     DEFERRED_RELEASES.clear()
     with contextlib.suppress(Exception):
@@ -165,7 +169,7 @@ def _flush_deferred(load_fn: Callable[[], dict[str, Any]], save_fn: Callable[[di
         if any(apply_release_to_pool(p_def, c, p, last_done=d, last_outcome=o, reserve_sec=rsec) for c, p, d, o in pending):
             save_fn(p_def)
 
-def mutate_pool_locked(fn: Callable[[dict[str, Any]], Any], *, pool_file: Path, pool_lock_file: Path, load_fn: Callable[[], dict[str, Any]] | None = None, save_fn: Callable[[dict[str, Any]], None] | None = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, record_lock_hold_fn: Callable[..., None] | None = None, reserve_sec_fn: Callable[[], float] | None = None, action: str = "pool-mutate") -> Any:
+def mutate_pool_locked(fn: Callable[[dict[str, Any]], Any], *, pool_file: Path, pool_lock_file: Path, load_fn: Optional[Callable[[], dict[str, Any]]] = None, save_fn: Optional[Callable[[dict[str, Any]], None]] = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, record_lock_hold_fn: Optional[Callable[..., None]] = None, reserve_sec_fn: Optional[Callable[[], float]] = None, action: str = "pool-mutate") -> Any:
     """在独立 pool.lock 互斥下执行读-改-写，支持同进程重入与信号延迟释放刷盘。"""
     _load = load_fn or (lambda: load_pool_unlocked(pool_file))
     _save = save_fn or (lambda p: save_pool_unlocked(pool_file, p, pid_alive_fn=pid_alive_fn))
@@ -200,18 +204,19 @@ def mutate_pool_locked(fn: Callable[[dict[str, Any]], Any], *, pool_file: Path, 
             if record_lock_hold_fn is not None:
                 record_lock_hold_fn(action="pool-lock-wait", priority=0, wait_sec=max(0.0, t_acq - t_wait), hold_sec=max(0.0, time.time() - t_acq))
 
-def load_pool_locked(*, pool_file: Path, pool_lock_file: Path, load_fn: Callable[[], dict[str, Any]] | None = None, record_lock_hold_fn: Callable[..., None] | None = None) -> dict[str, Any]:
+def load_pool_locked(*, pool_file: Path, pool_lock_file: Path, load_fn: Optional[Callable[[], dict[str, Any]]] = None, record_lock_hold_fn: Optional[Callable[..., None]] = None) -> dict[str, Any]:
     out: list[dict[str, Any]] = []
     mutate_pool_locked(lambda p: (out.append(p), POOL_NO_SAVE)[1], pool_file=pool_file, pool_lock_file=pool_lock_file, load_fn=load_fn, record_lock_hold_fn=record_lock_hold_fn, action="pool-read")
     return out[0] if out else {"conversations": {}, "retired": {}}
 
 def _is_entry_healthy(e: dict[str, Any]) -> bool: return e.get("last_done") is not False and str(e.get("last_outcome") or "") in ("", "done")
+def _is_clean_shared_idle(e: dict[str, Any], ts: float) -> bool: return _safe_int(e.get("turns")) == 0 and _is_entry_healthy(e) and _safe_float(e.get("reserved_until")) <= ts
 def _is_live_busy(e: dict[str, Any], pid_alive_fn: Callable[[int], bool]) -> bool: return e.get("status") == "busy" and pid_alive_fn(_safe_int(e.get("busy_pid")))
 def _is_active_dedicated(e: dict[str, Any], ts: float) -> bool: return bool(str(e.get("slot_key") or "")) and _safe_float(e.get("slot_expires_at")) > ts
-def _is_active_salvage(e: dict[str, Any], now: float, mt: int, grace: int = FOLLOWUP_GRACE_TURNS, sw: float | None = None) -> bool:
+def _is_active_salvage(e: dict[str, Any], now: float, mt: int, grace: int = FOLLOWUP_GRACE_TURNS, sw: Optional[float] = None) -> bool:
     return _settle_over_limit_idle(e, now, mt, grace, sw)[0] == "salvage"
 
-def _settle_over_limit_idle(entry: dict[str, Any], now: float, max_turns: int, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: float | None = None) -> tuple[str, str, float]:
+def _settle_over_limit_idle(entry: dict[str, Any], now: float, max_turns: int, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: Optional[float] = None) -> tuple[str, str, float]:
     """唯一超限结算纯函数：返回 (decision, reason, salvage_until)，decision ∈ {keep, salvage, retire}。"""
     if bool(entry.get("retire_pending")):
         return ("retire", "retire_pending_flushed", 0.0)
@@ -265,14 +270,14 @@ def trim_retired_tombstones(pool: dict[str, Any], *, max_retired: int = MAX_RETI
         del retired[cid]
     return len(evict)
 
-def retire_conv_in_pool(pool: dict[str, Any], conv_id: str, *, reason: str, now: float | None = None, mount_dir: str = "", slot_key: str = "", turns: int | None = None, max_retired: int = MAX_RETIRED_TOMBSTONES, trim: bool = True) -> dict[str, Any]:
+def retire_conv_in_pool(pool: dict[str, Any], conv_id: str, *, reason: str, now: Optional[float] = None, mount_dir: str = "", slot_key: str = "", turns: Optional[int] = None, max_retired: int = MAX_RETIRED_TOMBSTONES, trim: bool = True) -> dict[str, Any]:
     ensure_pool_shape(pool)
     ts = time.time() if now is None else now
     if not conv_id:
         return {}
     entry = pool["conversations"].pop(conv_id, None)
     ed = entry if isinstance(entry, dict) else {}
-    tomb = {"mount_dir": mount_dir or str(ed.get("mount_dir") or ""), "turns": _safe_int(ed.get("turns")) if turns is None else int(turns), "retired_ts": ts, "reason": reason, "slot_key": slot_key or str(ed.get("slot_key") or "")}
+    tomb = {"mount_dir": mount_dir or str(ed.get("mount_dir") or ""), "turns": _safe_int(ed.get("turns")) if turns is None else int(turns), "retired_ts": ts, "reason": reason, "slot_key": slot_key or str(ed.get("slot_key") or ""), "conv_title": str(ed.get("conv_title") or "")}
     pool["retired"][conv_id] = tomb
     if trim:
         trim_retired_tombstones(pool, max_retired=max_retired)
@@ -281,7 +286,7 @@ def retire_conv_in_pool(pool: dict[str, Any], conv_id: str, *, reason: str, now:
 def all_excluded_for_force_new(pool: dict[str, Any], extra_excluded: Iterable[str] = ()) -> list[str]:
     return sorted(set(ensure_pool_shape(pool)["conversations"].keys()) | set(pool["retired"].keys()) | {str(c) for c in extra_excluded if c})
 
-def reap_stale_slots(pool: dict[str, Any], *, now: float | None = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, max_turns: int | None = None, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: float | None = None, max_retired: int = MAX_RETIRED_TOMBSTONES) -> bool:
+def reap_stale_slots(pool: dict[str, Any], *, now: Optional[float] = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, max_turns: Optional[int] = None, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: Optional[float] = None, max_retired: int = MAX_RETIRED_TOMBSTONES) -> bool:
     """回收死 PID（显式标脏 last_done=False、不改 last_used_ts）、解绑过期专属槽并统一结算超限/抢救窗。"""
     ensure_pool_shape(pool)
     ts, mt, sw = (time.time() if now is None else now), (get_max_turns_per_conv() if max_turns is None else max_turns), (get_salvage_window_sec() if salvage_window_sec is None else salvage_window_sec)
@@ -316,7 +321,7 @@ def reap_stale_slots(pool: dict[str, Any], *, now: float | None = None, pid_aliv
             changed = True
     return changed
 
-def _select_bound_dedicated(pool: dict[str, Any], mount_canon: str, slot_key: str, ts: float, pid_alive_fn: Callable[[int], bool], unfinished: set[str], mt: int, max_retired: int) -> tuple[SelectionDecision | None, bool]:
+def _select_bound_dedicated(pool: dict[str, Any], mount_canon: str, slot_key: str, ts: float, pid_alive_fn: Callable[[int], bool], unfinished: set[str], mt: int, max_retired: int) -> tuple[Optional[SelectionDecision], bool]:
     convs, mutated = pool["conversations"], False
     for cid, entry in list(convs.items()):
         if not isinstance(entry, dict) or str(entry.get("slot_key") or "") != slot_key:
@@ -338,7 +343,7 @@ def _select_bound_dedicated(pool: dict[str, Any], mount_canon: str, slot_key: st
         return SelectionDecision([cid], sorted((set(convs.keys()) - {cid}) | set(pool["retired"].keys())), "ok", cid, 0, mutated, {"reused_dedicated": True}), mutated
     return None, mutated
 
-def select_candidates_for_mount(pool: dict[str, Any], mount_dir: str, *, slot_key: str = "", now: float | None = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, unfinished_convs: set[str] | None = None, max_turns: int | None = None, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: float | None = None, max_retired: int = MAX_RETIRED_TOMBSTONES) -> SelectionDecision:
+def select_candidates_for_mount(pool: dict[str, Any], mount_dir: str, *, slot_key: str = "", now: Optional[float] = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, unfinished_convs: Optional[set[str]] = None, max_turns: Optional[int] = None, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: Optional[float] = None, max_retired: int = MAX_RETIRED_TOMBSTONES) -> SelectionDecision:
     ensure_pool_shape(pool)
     ts, mount_canon = (time.time() if now is None else now), canonical_mount_dir(mount_dir)
     mt, sw = (get_max_turns_per_conv() if max_turns is None else max_turns), (get_salvage_window_sec() if salvage_window_sec is None else salvage_window_sec)
@@ -360,12 +365,12 @@ def select_candidates_for_mount(pool: dict[str, Any], mount_dir: str, *, slot_ke
             excluded_set.add(cid)
             mutated = True
             continue
-        if dec == "salvage" or not _is_entry_healthy(entry) or (entry.get("last_done") is None and cid in unfinished):
+        if dec == "salvage" or not _is_clean_shared_idle(entry, ts) or (entry.get("last_done") is None and cid in unfinished):
             excluded_set.add(cid)
             continue
         emount = canonical_mount_dir(entry.get("mount_dir"))
         if mount_canon and emount == mount_canon:
-            pref_rows.append((_safe_int(entry.get("turns")), _safe_float(entry.get("last_used_ts")), cid))
+            pref_rows.append((0, _safe_float(entry.get("last_used_ts")), cid))
         elif emount and mount_canon and emount != mount_canon:
             excluded_set.add(cid)
     pref_rows.sort(key=lambda x: (x[0], x[1], x[2]))
@@ -388,7 +393,7 @@ def _normalize_slot_key_binding(pool: dict[str, Any], conv_id: str, eff_sk: str,
         else:
             o.update(slot_key="", slot_bound_ts=0.0, slot_expires_at=0.0)
 
-def apply_claim_to_pool(pool: dict[str, Any], conv_id: str, *, mount_dir: str, busy_pid: int, task_id: str, slot_key: str = "", preserve_slot_key: bool = False, conv_title: str = "", app_tag: str = "", now: float | None = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, slot_ttl_sec: float | None = None, max_turns: int | None = None, max_retired: int = MAX_RETIRED_TOMBSTONES) -> dict[str, Any]:
+def apply_claim_to_pool(pool: dict[str, Any], conv_id: str, *, mount_dir: str, busy_pid: int, task_id: str, slot_key: str = "", preserve_slot_key: bool = False, conv_title: str = "", app_tag: str = "", now: Optional[float] = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, slot_ttl_sec: Optional[float] = None, max_turns: Optional[int] = None, max_retired: int = MAX_RETIRED_TOMBSTONES) -> dict[str, Any]:
     ensure_pool_shape(pool)
     ts, ttl, mt, mount_canon = (time.time() if now is None else now), (get_slot_ttl_sec() if slot_ttl_sec is None else slot_ttl_sec), (get_max_turns_per_conv() if max_turns is None else max_turns), canonical_mount_dir(mount_dir)
     convs, was_retired = pool["conversations"], pool["retired"].pop(conv_id, None)
@@ -413,13 +418,15 @@ def apply_claim_to_pool(pool: dict[str, Any], conv_id: str, *, mount_dir: str, b
         entry["retire_pending"] = True
         if retire_reason:
             entry["retire_reason"] = retire_reason
-    for k, v in (("conv_title", conv_title), ("app_tag", app_tag)):
-        if v or (preserve_slot_key and prev.get(k)):
-            entry[k] = v or str(prev.get(k) or "")
+    prev_title = str(prev.get("conv_title") or (was_retired or {}).get("conv_title") or "")
+    if conv_title or prev_title:
+        entry["conv_title"] = conv_title or prev_title
+    if app_tag or (preserve_slot_key and prev.get("app_tag")):
+        entry["app_tag"] = app_tag or str(prev.get("app_tag") or "")
     convs[conv_id] = entry
     return entry
 
-def apply_release_to_pool(pool: dict[str, Any], conv_id: str, owner_pid: int, *, last_done: bool | None = None, last_outcome: str = "", reserve_sec: float = 0.0, now: float | None = None, max_turns: int | None = None, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: float | None = None, slot_ttl_sec: float | None = None, max_retired: int = MAX_RETIRED_TOMBSTONES) -> bool:
+def apply_release_to_pool(pool: dict[str, Any], conv_id: str, owner_pid: int, *, last_done: Optional[bool] = None, last_outcome: str = "", reserve_sec: float = 0.0, now: Optional[float] = None, max_turns: Optional[int] = None, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: Optional[float] = None, slot_ttl_sec: Optional[float] = None, max_retired: int = MAX_RETIRED_TOMBSTONES) -> bool:
     ensure_pool_shape(pool)
     entry = pool["conversations"].get(conv_id)
     if not isinstance(entry, dict) or _safe_int(entry.get("busy_pid")) != int(owner_pid):
@@ -438,17 +445,17 @@ def apply_release_to_pool(pool: dict[str, Any], conv_id: str, owner_pid: int, *,
     _apply_settlement(pool, conv_id, entry, ts, mt, grace_turns, sw, max_retired)
     return True
 
-def prune_idle_pool_entries(pool: dict[str, Any], max_idle_per_mount: int | None = None, *, max_dedicated_idle_per_mount: int | None = None, max_total_active: int = MAX_TOTAL_ACTIVE_CONVS, max_retired: int = MAX_RETIRED_TOMBSTONES, now: float | None = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, max_turns: int | None = None, grace_turns: int = FOLLOWUP_GRACE_TURNS) -> int:
-    """物理分桶裁剪：桶 A(共享空闲<=3) + 桶 B(专属空闲<=16) + 全局非受保护硬顶(50-protected)，硬守 C+R<=250。"""
+def prune_idle_pool_entries(pool: dict[str, Any], max_idle_per_mount: Optional[int] = None, *, max_dedicated_idle_per_mount: Optional[int] = None, max_total_active: int = MAX_TOTAL_ACTIVE_CONVS, max_retired: int = MAX_RETIRED_TOMBSTONES, now: Optional[float] = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, max_turns: Optional[int] = None, grace_turns: int = FOLLOWUP_GRACE_TURNS) -> int:
+    """物理三桶裁剪：桶 A(干净空槽 turns==0) + 桶 B(活跃专属) + 桶 C(无主已用旧槽 turns>0<=8) + 全局硬顶先清桶 C。"""
     ensure_pool_shape(pool)
     ts, mt = (time.time() if now is None else now), (get_max_turns_per_conv() if max_turns is None else max_turns)
     shared_cap = get_max_idle_per_mount() if max_idle_per_mount is None else max(MIN_IDLE_PER_MOUNT, int(max_idle_per_mount))
     ded_cap = get_max_dedicated_idle_per_mount() if max_dedicated_idle_per_mount is None else max(1, int(max_dedicated_idle_per_mount))
-    protected_count, shared_by_mount, ded_by_mount = 0, {}, {}
+    protected_count, shared_by_mount, ded_by_mount, used_by_mount = 0, {}, {}, {}
 
     def _evict(cid: str, reason: str) -> None:
         e = pool["conversations"].get(cid)
-        if isinstance(e, dict) and (_safe_int(e.get("turns")) > 0 or not _is_entry_healthy(e)):
+        if isinstance(e, dict) and (_safe_int(e.get("turns")) > 0 or not _is_entry_healthy(e) or bool(str(e.get("conv_title") or "").strip())):
             retire_conv_in_pool(pool, cid, reason=reason, now=ts, max_retired=max_retired, trim=False)
         else:
             pool["conversations"].pop(cid, None)
@@ -456,29 +463,34 @@ def prune_idle_pool_entries(pool: dict[str, Any], max_idle_per_mount: int | None
     for cid, entry in list(pool["conversations"].items()):
         if not isinstance(entry, dict):
             continue
-        if _is_live_busy(entry, pid_alive_fn) or _safe_float(entry.get("reserved_until")) > ts or _is_active_salvage(entry, ts, mt, grace_turns):
+        turns = _safe_int(entry.get("turns"))
+        reserved_active = _safe_float(entry.get("reserved_until")) > ts
+        if _is_live_busy(entry, pid_alive_fn) or _is_active_salvage(entry, ts, mt, grace_turns) or (turns == 0 and reserved_active):
             protected_count += 1
             continue
-        row = (0 if _is_entry_healthy(entry) else 1, -_safe_float(entry.get("last_used_ts")), _safe_int(entry.get("turns")), cid)
-        (ded_by_mount if _is_active_dedicated(entry, ts) else shared_by_mount).setdefault(canonical_mount_dir(entry.get("mount_dir")), []).append(row)
+        is_ded = _is_active_dedicated(entry, ts)
+        bucket_rank = 0 if (is_ded or turns == 0) else 1
+        row = (bucket_rank, 0 if _is_entry_healthy(entry) else 1, 0 if (bucket_rank == 1 and reserved_active) else 1, -_safe_float(entry.get("last_used_ts")), turns, cid)
+        target_map = ded_by_mount if is_ded else (shared_by_mount if turns == 0 else used_by_mount)
+        target_map.setdefault(canonical_mount_dir(entry.get("mount_dir")), []).append(row)
     pruned, survivors = 0, []
-    for bucket, cap, reason in ((shared_by_mount, shared_cap, "pruned_shared"), (ded_by_mount, ded_cap, "pruned_dedicated")):
+    for bucket, cap, reason in ((shared_by_mount, shared_cap, "pruned_shared"), (ded_by_mount, ded_cap, "pruned_dedicated"), (used_by_mount, DEFAULT_MAX_USED_IDLE_PER_MOUNT, "pruned_used_idle")):
         for rows in bucket.values():
             rows.sort()
             survivors.extend(rows[:cap])
-            for _h, _nts, _t, cid in rows[cap:]:
-                _evict(cid, reason)
+            for row in rows[cap:]:
+                _evict(row[5], reason)
                 pruned += 1
     max_unprotected = max(0, int(max_total_active) - protected_count)
     if len(survivors) > max_unprotected:
         survivors.sort()
-        for _h, _nts, _t, cid in survivors[max_unprotected:]:
-            _evict(cid, "pruned_global_cap")
+        for row in survivors[max_unprotected:]:
+            _evict(row[5], "pruned_global_cap")
             pruned += 1
     trim_retired_tombstones(pool, max_retired=max_retired)
     return pruned
 
-def check_pool_conv_followup_allowed(pool: dict[str, Any], conv_id: str, *, now: float | None = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, max_turns: int | None = None, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: float | None = None) -> tuple[bool, int, str, dict[str, Any]]:
+def check_pool_conv_followup_allowed(pool: dict[str, Any], conv_id: str, *, now: Optional[float] = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, max_turns: Optional[int] = None, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: Optional[float] = None) -> tuple[bool, int, str, dict[str, Any]]:
     ensure_pool_shape(pool)
     ts, mt = (time.time() if now is None else now), (get_max_turns_per_conv() if max_turns is None else max_turns)
     def _deny(msg: str, **extra: Any) -> tuple[bool, int, str, dict[str, Any]]:
@@ -501,7 +513,7 @@ def check_pool_conv_followup_allowed(pool: dict[str, Any], conv_id: str, *, now:
                 return _deny(f"原会话 {conv_id} 超限抢救窗口已过期（turns={turns}/{mt}），无法追问，请改用新派", salvage_expired=True, turns=turns)
     return (True, 0, "ok", {})
 
-def release_or_retire_slot(pool: dict[str, Any], *, action: str, slot_key: str = "", conv_id: str = "", now: float | None = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, max_turns: int | None = None, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: float | None = None, max_retired: int = MAX_RETIRED_TOMBSTONES) -> tuple[int, dict[str, Any], bool]:
+def release_or_retire_slot(pool: dict[str, Any], *, action: str, slot_key: str = "", conv_id: str = "", now: Optional[float] = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, max_turns: Optional[int] = None, grace_turns: int = FOLLOWUP_GRACE_TURNS, salvage_window_sec: Optional[float] = None, max_retired: int = MAX_RETIRED_TOMBSTONES) -> tuple[int, dict[str, Any], bool]:
     ensure_pool_shape(pool)
     ts, mt = (time.time() if now is None else now), (get_max_turns_per_conv() if max_turns is None else max_turns)
     reaped = reap_stale_slots(pool, now=ts, pid_alive_fn=pid_alive_fn, max_turns=mt, grace_turns=grace_turns, salvage_window_sec=salvage_window_sec, max_retired=max_retired)
@@ -529,18 +541,19 @@ def release_or_retire_slot(pool: dict[str, Any], *, action: str, slot_key: str =
     bpid, eff_sk = _safe_int(target_entry.get("busy_pid")), str(target_entry.get("slot_key") or slot_key)
     if _is_live_busy(target_entry, pid_alive_fn):
         return EXIT_CODE_CONV_UNHEALTHY, _resp(EXIT_CODE_CONV_UNHEALTHY, "slot_busy", "rejected_busy", eff_sk, target_cid, bpid), reaped
-    if action == "retire" or not _is_entry_healthy(target_entry) or (mt > 0 and _safe_int(target_entry.get("turns")) >= mt) or bool(target_entry.get("retire_pending")):
-        ret_reason = "manual_retire" if action == "retire" else "release_upgraded_to_retire"
+    turns = _safe_int(target_entry.get("turns"))
+    if action == "retire" or not _is_entry_healthy(target_entry) or (mt > 0 and turns >= mt) or bool(target_entry.get("retire_pending")) or turns > 0:
+        ret_reason = "manual_retire" if action == "retire" else ("release_upgraded_to_retire" if (not _is_entry_healthy(target_entry) or (mt > 0 and turns >= mt) or bool(target_entry.get("retire_pending"))) else "release_used_upgraded_to_retire")
         tomb = retire_conv_in_pool(pool, target_cid, reason=ret_reason, now=ts, slot_key=eff_sk, max_retired=max_retired)
         return 0, _resp(0, ret_reason, "retired", eff_sk, target_cid, retired_ts=tomb["retired_ts"]), True
     target_entry.update(slot_key="", slot_bound_ts=0.0, slot_expires_at=0.0, reserved_until=0.0)
     target_entry.pop("salvage_until", None)
     return 0, _resp(0, "released_to_shared", "released", eff_sk, target_cid), True
 
-def pool_summary_counts(pool: dict[str, Any], mount_dir: str = "", *, now: float | None = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, max_turns: int | None = None) -> dict[str, int]:
+def pool_summary_counts(pool: dict[str, Any], mount_dir: str = "", *, now: Optional[float] = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, max_turns: Optional[int] = None) -> dict[str, int]:
     ensure_pool_shape(pool)
     ts, mt, m_canon = (time.time() if now is None else now), (get_max_turns_per_conv() if max_turns is None else max_turns), canonical_mount_dir(mount_dir)
-    shared_idle = dedicated_idle = busy = salvage = 0
+    shared_idle = used_idle = dedicated_idle = busy = salvage = 0
     for e in pool["conversations"].values():
         if not isinstance(e, dict) or (m_canon and canonical_mount_dir(e.get("mount_dir")) != m_canon):
             continue
@@ -550,16 +563,17 @@ def pool_summary_counts(pool: dict[str, Any], mount_dir: str = "", *, now: float
             salvage += 1
         elif _is_active_dedicated(e, ts):
             dedicated_idle += 1
-        elif _safe_float(e.get("reserved_until")) <= ts and _is_entry_healthy(e) and (mt <= 0 or _safe_int(e.get("turns")) < mt):
+        elif _is_clean_shared_idle(e, ts):
             shared_idle += 1
+        elif _safe_int(e.get("turns")) > 0:
+            used_idle += 1
     retired_count = sum(1 for m in pool["retired"].values() if not m_canon or (isinstance(m, dict) and canonical_mount_dir(m.get("mount_dir")) == m_canon))
-    return {"shared_idle": shared_idle, "dedicated_idle": dedicated_idle, "busy": busy, "salvage": salvage, "retired": retired_count, "max_turns": mt}
+    return {"shared_idle": shared_idle, "used_idle": used_idle, "dedicated_idle": dedicated_idle, "busy": busy, "salvage": salvage, "retired": retired_count, "max_turns": mt}
 
 def format_code13_diag(pool: dict[str, Any], mount_dir: str, *, pid_alive_fn: Callable[[int], bool] = _default_pid_alive) -> str:
-    c = pool_summary_counts(pool, mount_dir, pid_alive_fn=pid_alive_fn)
-    return f"[shared_idle={c['shared_idle']} dedicated_idle={c['dedicated_idle']} busy={c['busy']} salvage={c['salvage']} retired={c['retired']} max_turns={c['max_turns']}] 可执行 `gemini-app-run prepare-pool --dir {mount_dir}` 补槽、调用 `release_slot` 释放闲置专属槽，或显式传 `allow_folder_menu=true`。"
+    return slot_naming.format_code13_diag(pool_summary_counts(pool, mount_dir, pid_alive_fn=pid_alive_fn), mount_dir)
 
-def inspect_pool_free(pool: dict[str, Any], mount_dir: str, *, slot_key: str = "", now: float | None = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, unfinished_convs: set[str] | None = None) -> tuple[int, dict[str, Any]]:
+def inspect_pool_free(pool: dict[str, Any], mount_dir: str, *, slot_key: str = "", now: Optional[float] = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive, unfinished_convs: Optional[set[str]] = None) -> tuple[int, dict[str, Any]]:
     """纯只读探测：不修改传入 pool，内存中即时模拟死 PID 回收与 TTL 过期。"""
     ts = time.time() if now is None else now
     snapshot = copy.deepcopy(ensure_pool_shape(pool))
@@ -567,7 +581,7 @@ def inspect_pool_free(pool: dict[str, Any], mount_dir: str, *, slot_key: str = "
     decision = select_candidates_for_mount(snapshot, mount_dir, slot_key=slot_key, now=ts, pid_alive_fn=pid_alive_fn, unfinished_convs=unfinished_convs)
     counts = pool_summary_counts(snapshot, mount_dir, now=ts, pid_alive_fn=pid_alive_fn)
     free_count = len(decision.preferred)
-    payload: dict[str, Any] = {"ok": decision.slot_state != "mount_conflict" and free_count > 0, "free_count": free_count, "busy_count": counts["busy"], "dedicated_idle_count": counts["dedicated_idle"], "salvage_count": counts["salvage"], "retired_count": counts["retired"], "total_for_mount": free_count + counts["busy"], "free_conv_ids": decision.preferred}
+    payload: dict[str, Any] = {"ok": decision.slot_state != "mount_conflict" and free_count > 0, "free_count": free_count, "used_idle_count": counts["used_idle"], "busy_count": counts["busy"], "dedicated_idle_count": counts["dedicated_idle"], "salvage_count": counts["salvage"], "retired_count": counts["retired"], "total_for_mount": free_count + counts["busy"], "free_conv_ids": decision.preferred}
     if slot_key:
         payload.update(slot_key=slot_key, slot_state=decision.slot_state, bound_conv_id=decision.bound_conv_id)
         if decision.slot_state == "mount_conflict":
@@ -575,22 +589,6 @@ def inspect_pool_free(pool: dict[str, Any], mount_dir: str, *, slot_key: str = "
             return 2, payload
     return (0 if free_count > 0 else 1), payload
 
-def format_pool_status(pool: dict[str, Any], *, as_json: bool = False, include_retired: bool = False, now: float | None = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive) -> str:
+def format_pool_status(pool: dict[str, Any], *, as_json: bool = False, include_retired: bool = False, now: Optional[float] = None, pid_alive_fn: Callable[[int], bool] = _default_pid_alive) -> str:
     ensure_pool_shape(pool)
-    counts, th = pool_summary_counts(pool, now=now, pid_alive_fn=pid_alive_fn), effective_thresholds()
-    if as_json:
-        payload: dict[str, Any] = {"conversations": pool["conversations"], "retired_count": counts["retired"], "summary": counts, **th}
-        if include_retired:
-            payload["retired"] = pool["retired"]
-        return json.dumps(payload, ensure_ascii=False, indent=2)
-    summary_tag = f"shared_idle={counts['shared_idle']}/{get_max_idle_per_mount()} dedicated_idle={counts['dedicated_idle']}/{th['max_dedicated_idle_per_mount']} retired={counts['retired']}/{MAX_RETIRED_TOMBSTONES}"
-    convs = pool["conversations"]
-    lines = [f"会话复用池（共 {len(convs)} 个槽位 | {summary_tag}）："] if convs else [f"当前会话复用池为空（首次派活会自动发现已挂载父目录的空闲历史会话，或运行 prepare-pool --dir <父目录> 预建）。| {summary_tag}"]
-    for cid, e in sorted(convs.items()):
-        if isinstance(e, dict):
-            sk_part = f" | 槽键={e['slot_key']}" if e.get("slot_key") else ""
-            lines.append(f"  - {cid} | 挂载={e.get('mount_dir')} | 状态={e.get('status')} | PID={e.get('busy_pid', 0)} | 轮数={e.get('turns', 0)}{sk_part}")
-    if include_retired:
-        lines.append(f"已退休墓碑（共 {len(pool['retired'])} 条）：")
-        lines.extend(f"  - {cid} | 挂载={m.get('mount_dir')} | 轮数={m.get('turns', 0)} | 原因={m.get('reason', '')} | 槽键={m.get('slot_key', '')}" for cid, m in sorted(pool["retired"].items()) if isinstance(m, dict))
-    return "\n".join(lines)
+    return slot_naming.format_pool_status(pool, pool_summary_counts(pool, now=now, pid_alive_fn=pid_alive_fn), effective_thresholds(), max_idle_per_mount=get_max_idle_per_mount(), max_retired_tombstones=MAX_RETIRED_TOMBSTONES, as_json=as_json, include_retired=include_retired)

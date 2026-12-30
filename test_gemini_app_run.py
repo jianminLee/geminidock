@@ -598,6 +598,7 @@ class TestGeminiAppRunBackground(unittest.TestCase):
         env["GEMINI_APP_RUN_HELPER_BIN"] = str(self.fake_helper)
         env["FAKE_HELPER_LOG"] = str(self.log_file)
         env["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(p) for p in (connected or [])])
+        env["GEMINI_APP_RUN_REFILL_LOW_WATERMARK"] = "0"
         env.pop("GEMINI_APP_RUN_ALLOW_OPEN_PANEL", None)
         env.pop("GEMINI_APP_RUN_ALLOW_FOLDER_MENU", None)
         env.pop("GEMINI_APP_RUN_RESERVE_SEC", None)
@@ -884,7 +885,7 @@ function run(argv) {
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
-        logs = self._read_logs()
+        logs = [r for r in self._read_logs() if r.get("cmd") == "dispatch"]
         self.assertEqual(len(logs), 1)
         rec = logs[0]
         self.assertEqual(rec["mount_dir"], str(self.parent_a))
@@ -901,7 +902,7 @@ function run(argv) {
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
-        logs = self._read_logs()
+        logs = [r for r in self._read_logs() if r.get("cmd") == "dispatch"]
         self.assertEqual(len(logs), 1)
         self.assertTrue(logs[0]["prompt"].startswith("读 .gemini-task/"))
 
@@ -927,7 +928,7 @@ function run(argv) {
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
-        logs = self._read_logs()
+        logs = [r for r in self._read_logs() if r.get("cmd") == "dispatch"]
         self.assertEqual(len(logs), 1)
         self.assertTrue(logs[0]["allow_open_panel"])
 
@@ -961,7 +962,7 @@ function run(argv) {
                 if pr.poll() is None:
                     pr.kill()
 
-        logs = sorted(self._read_logs(), key=lambda r: r["t0"])
+        logs = sorted([r for r in self._read_logs() if r.get("cmd") == "dispatch"], key=lambda r: r["t0"])
         self.assertEqual(len(logs), 3)
         for i in range(1, len(logs)):
             self.assertGreaterEqual(
@@ -1049,16 +1050,25 @@ function run(argv) {
                 "sidebar.conversation.c_stale_dead": {
                     "mount_dir": str(self.parent_a),
                     "status": "busy",
-                    "busy_pid": 999999,  # 死 PID，应自动回收成空闲
-                    "turns": 1,
+                    "busy_pid": 999999,  # 死 PID，应自动回收成空闲干净槽
+                    "turns": 0,
                     "last_used_ts": 50.0,
                 },
                 "sidebar.conversation.c_idle_more_turns": {
                     "mount_dir": str(self.parent_a),
                     "status": "idle",
                     "busy_pid": 0,
-                    "turns": 5,
+                    "turns": 0,
                     "last_used_ts": 200.0,
+                },
+                "sidebar.conversation.c_used_non_shared": {
+                    "mount_dir": str(self.parent_a),
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "turns": 5,
+                    "last_used_ts": 10.0,
+                    "last_done": True,
+                    "last_outcome": "done",
                 },
                 "sidebar.conversation.c_other_root": {
                     "mount_dir": str(other_root),
@@ -1088,15 +1098,16 @@ function run(argv) {
             rec["preferred_convs"],
             ["sidebar.conversation.c_stale_dead", "sidebar.conversation.c_idle_more_turns"],
         )
-        # 活跃 busy 与其他父目录会话均被排除，杜绝串话与挂错目录
+        # 活跃 busy、其他父目录与已用旧槽(turns>0)均被排除，杜绝串话与挂错目录
         self.assertIn("sidebar.conversation.c_busy_live", rec["excluded_convs"])
         self.assertIn("sidebar.conversation.c_other_root", rec["excluded_convs"])
+        self.assertIn("sidebar.conversation.c_used_non_shared", rec["excluded_convs"])
         # 任务结束后租约自动释放为 idle，turns 递增
         pool_after = json.loads(pool_file.read_text(encoding="utf-8"))
         e = pool_after["conversations"]["sidebar.conversation.c_stale_dead"]
         self.assertEqual(e["status"], "idle")
         self.assertEqual(e["busy_pid"], 0)
-        self.assertEqual(e["turns"], 2)
+        self.assertEqual(e["turns"], 1)
 
     def test_pool_all_busy_retries_until_slot_free(self):
         """当池内槽位全忙（pool_all_busy=true）时，派活循环自动等待并重试成功。"""
@@ -1112,7 +1123,7 @@ function run(argv) {
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
-        logs = self._read_logs()
+        logs = [r for r in self._read_logs() if r.get("cmd") == "dispatch"]
         self.assertEqual(len(logs), 2, f"应先遇到全忙再重试成功：{logs}")
 
     def test_prepare_pool_and_pool_status_cli(self):
@@ -1189,14 +1200,14 @@ function run(argv) {
         )
         self.assertEqual(p_other.returncode, 0, (p_other.stdout, p_other.stderr))
 
-        # 4) 死 PID 的 busy 租约按 idle 算 -> 退 0
+        # 4) 死 PID 的干净 busy 租约(turns=0)回收按 idle 算 -> 退 0；已用(turns=1)计入 used_idle 不入共享池 -> 退 1
         pool_file.write_text(json.dumps({
             "conversations": {
                 "sidebar.conversation.c_dead": {
                     "mount_dir": str(self.parent_a),
                     "status": "busy",
                     "busy_pid": 999999,
-                    "turns": 1,
+                    "turns": 0,
                 },
             }
         }), encoding="utf-8")
@@ -1208,6 +1219,24 @@ function run(argv) {
         d_dead = json.loads(p_dead.stdout.strip())
         self.assertTrue(d_dead["ok"])
         self.assertEqual(d_dead["free_count"], 1)
+
+        pool_file.write_text(json.dumps({
+            "conversations": {
+                "sidebar.conversation.c_dead_used": {
+                    "mount_dir": str(self.parent_a),
+                    "status": "busy",
+                    "busy_pid": 999999,
+                    "turns": 1,
+                },
+            }
+        }), encoding="utf-8")
+        p_dead_used = subprocess.run(
+            [str(CLI_BIN), "pool-free", "--dir", str(self.child_a), "--json"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_dead_used.returncode, 1, (p_dead_used.stdout, p_dead_used.stderr))
+        d_dead_used = json.loads(p_dead_used.stdout.strip())
+        self.assertEqual((d_dead_used["free_count"], d_dead_used["used_idle_count"]), (0, 1))
 
         # 全程不调用 dispatch / prepare-pool-slot 等 UI 操作
         self.assertEqual(self._read_logs(), [])
@@ -1243,13 +1272,26 @@ function run(argv) {
         self.assertEqual(e1["busy_pid"], 0)
         self.assertEqual(e1["turns"], 1)
 
-        # 3) 再次派活（即使不带 --allow-folder-menu）直接复用刚入池的 c_new001
-        p2 = subprocess.run(
+        # 3) 已用槽 c_new001 (turns=1) 不再被无关共享派活复用（退 13），但可通过 --conv-id 追问复用使 turns=2
+        p2_no = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
             env=env_base, capture_output=True, text=True,
         )
+        self.assertEqual(p2_no.returncode, 13, (p2_no.stdout, p2_no.stderr))
+        env_fu = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["idle"]),
+                "FAKE_CONTINUE_DONE_ON_CALL": "1",
+                "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p2 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--conv-id", "sidebar.conversation.c_new001", "--timeout", "1", "--poll", "0.5"],
+            env=env_fu, capture_output=True, text=True,
+        )
         self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
-        self.assertIn("模式=reuse", p2.stderr)
         pool2 = json.loads(pool_file.read_text(encoding="utf-8"))
         self.assertEqual(pool2["conversations"]["sidebar.conversation.c_new001"]["turns"], 2)
 
@@ -1279,7 +1321,7 @@ function run(argv) {
             for pr in procs:
                 if pr.poll() is None:
                     pr.kill()
-        logs = sorted(self._read_logs(), key=lambda r: r["t0"])
+        logs = sorted([r for r in self._read_logs() if r.get("cmd") == "dispatch"], key=lambda r: r["t0"])
         self.assertEqual(len(logs), 2)
         self.assertGreaterEqual(logs[1]["t0"], logs[0]["t1"] - 0.02, f"并发建槽未串行：{logs}")
         pool3 = json.loads(pool_file.read_text(encoding="utf-8"))
@@ -1852,15 +1894,15 @@ function run(argv) {
                 },
                 "sidebar.conversation.c_attn": {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 1, "last_used_ts": 101.0, "last_done": True, "last_outcome": "done",
+                    "turns": 0, "last_used_ts": 101.0, "last_done": True, "last_outcome": "done",
                 },
                 "sidebar.conversation.c_busy": {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 2, "last_used_ts": 102.0, "last_done": True, "last_outcome": "done",
+                    "turns": 0, "last_used_ts": 102.0, "last_done": True, "last_outcome": "done",
                 },
                 "sidebar.conversation.c_good": {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 3, "last_used_ts": 103.0, "last_done": True, "last_outcome": "done",
+                    "turns": 0, "last_used_ts": 103.0, "last_done": True, "last_outcome": "done",
                 },
             }
         }
@@ -1907,7 +1949,7 @@ function run(argv) {
             "conversations": {
                 old_cid: {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                    "turns": 0, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
                 }
             }
         }, ensure_ascii=False), encoding="utf-8")
@@ -1959,7 +2001,7 @@ function run(argv) {
             "conversations": {
                 old_cid: {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                    "turns": 0, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
                 }
             }
         }, ensure_ascii=False), encoding="utf-8")
@@ -2002,7 +2044,7 @@ function run(argv) {
             "conversations": {
                 old_cid: {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                    "turns": 0, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
                 }
             }
         }, ensure_ascii=False), encoding="utf-8")
@@ -2042,7 +2084,7 @@ function run(argv) {
             "conversations": {
                 cid: {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                    "turns": 0, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
                 }
             }
         }, ensure_ascii=False), encoding="utf-8")
@@ -2298,7 +2340,7 @@ function run(argv) {
                 "status": "idle",
                 "busy_pid": 0,
                 "task_id": "",
-                "turns": i,
+                "turns": 0,
                 "last_used_ts": 1000.0 + i,
                 "last_done": True,
                 "last_outcome": "done",
@@ -2410,7 +2452,7 @@ function run(argv) {
                 "status": "idle",
                 "busy_pid": 0,
                 "task_id": "",
-                "turns": 1,
+                "turns": 0,
                 "last_used_ts": 100.0 + i,
                 "last_done": True,
                 "last_outcome": "done",
@@ -2432,7 +2474,7 @@ function run(argv) {
                 "status": "idle",
                 "busy_pid": 0,
                 "task_id": "",
-                "turns": 1,
+                "turns": 0,
                 "last_used_ts": 200.0 + i,
                 "last_done": True,
                 "last_outcome": "done",
@@ -2441,7 +2483,7 @@ function run(argv) {
         pool_file.write_text(json.dumps({"conversations": convs}, ensure_ascii=False), encoding="utf-8")
         env = self._base_env(
             connected=[self.parent_a, other_root],
-            extra={"FAKE_CONV_ID": "sidebar.conversation.c_a_idle_09", "GEMINI_APP_RUN_RESERVE_SEC": "0"},
+            extra={"FAKE_CONV_ID": "sidebar.conversation.c_a_idle_09", "GEMINI_APP_RUN_RESERVE_SEC": "0", "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "3"},
         )
         p = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
@@ -2449,11 +2491,12 @@ function run(argv) {
         )
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         pool_after = json.loads(pool_file.read_text(encoding="utf-8"))["conversations"]
-        a_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "idle"]
+        a_clean = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "idle" and e["turns"] == 0]
         a_busy = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "busy"]
         b_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_b and e["status"] == "idle"]
-        self.assertEqual(len(a_idle), 3, a_idle)
-        self.assertEqual(sorted(a_idle), ["sidebar.conversation.c_a_idle_07", "sidebar.conversation.c_a_idle_08", "sidebar.conversation.c_a_idle_09"])
+        self.assertEqual(len(a_clean), 3, a_clean)
+        self.assertEqual(sorted(a_clean), ["sidebar.conversation.c_a_idle_06", "sidebar.conversation.c_a_idle_07", "sidebar.conversation.c_a_idle_08"])
+        self.assertIn("sidebar.conversation.c_a_idle_09", pool_after)
         self.assertEqual(sorted(a_busy), ["sidebar.conversation.c_a_busy_00", "sidebar.conversation.c_a_busy_01"])
         self.assertEqual(len(b_idle), 3, b_idle)
         self.assertEqual(sorted(b_idle), ["sidebar.conversation.c_b_idle_03", "sidebar.conversation.c_b_idle_04", "sidebar.conversation.c_b_idle_05"])
@@ -2623,12 +2666,23 @@ function run(argv) {
                     "status": "idle",
                     "busy_pid": 0,
                     "task_id": "",
+                    "turns": 0,
+                    "last_used_ts": time.time() - 8000.0,
+                    "last_done": True,
+                    "last_outcome": "done",
+                    "reserved_until": time.time() - 10.0,
+                },
+                "sidebar.conversation.c_res_exp_used": {
+                    "mount_dir": str(self.parent_a.resolve()),
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "task_id": "",
                     "turns": 1,
                     "last_used_ts": time.time() - 8000.0,
                     "last_done": True,
                     "last_outcome": "done",
                     "reserved_until": time.time() - 10.0,
-                }
+                },
             }
         }, ensure_ascii=False), encoding="utf-8")
         env = self._base_env(
@@ -2637,7 +2691,9 @@ function run(argv) {
         )
         pf = subprocess.run([str(CLI_BIN), "pool-free", "--dir", str(self.child_a), "--json"], env=env, capture_output=True, text=True)
         self.assertEqual(pf.returncode, 0, (pf.stdout, pf.stderr))
-        self.assertIn(cid, json.loads(pf.stdout)["free_conv_ids"])
+        pf_data = json.loads(pf.stdout)
+        self.assertEqual(pf_data["free_conv_ids"], [cid])
+        self.assertEqual(pf_data["used_idle_count"], 1)
 
         p = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
@@ -3619,7 +3675,7 @@ function run(argv) {
                 },
                 "sidebar.conversation.c_alive": {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 1, "last_used_ts": 101.0, "last_done": True, "last_outcome": "done",
+                    "turns": 0, "last_used_ts": 101.0, "last_done": True, "last_outcome": "done",
                 },
             }
         }, ensure_ascii=False), encoding="utf-8")

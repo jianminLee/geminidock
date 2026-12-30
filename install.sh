@@ -116,6 +116,8 @@ fi
 FILES_TO_COPY=(
   "gemini-app-run"
   "pool_slots.py"
+  "slot_naming.py"
+  "pool_refill.py"
   "ax_helper.swift"
   "run_status.py"
   "mcp_server.py"
