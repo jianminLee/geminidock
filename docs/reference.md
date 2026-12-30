@@ -7,16 +7,17 @@
 ## 1. CLI 子命令一览（`gemini-app-run`）
 
 ```bash
-# 派发新任务（阻塞等待 result.md 末行出现 DONE 或超时）
-gemini-app-run --dir <项目目录> --brief <任务书.md> [--model <模型名>] [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
+# 派发新任务（阻塞等待 result.md 末行出现 DONE 或超时；可选 --slot-key 绑定会话专属槽）
+gemini-app-run --dir <项目目录> --brief <任务书.md> [--slot-key=<session>:plan] [--model <模型名>] [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
 
-# 在已有 Gemini App 对话中追问续做
+# 在已有 Gemini App 对话中追问续做（与 --slot-key 互斥）
 gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--model <模型名>] [--timeout 15]
 
 # 会话复用池与目录挂载管理
 gemini-app-run prepare-pool --dir <父目录> [--count 2]
-gemini-app-run pool-status
-gemini-app-run pool-free --dir <项目目录> [--json]
+gemini-app-run pool-status [--json] [--retired]
+gemini-app-run pool-free --dir <项目目录> [--slot-key=<key>] [--json]
+gemini-app-run pool-release --action={release|retire} [--slot-key=<key>] [--conv-id=<cid>] [--json]
 gemini-app-run resolve-mount --dir <项目目录> [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
@@ -55,6 +56,7 @@ bash uninstall.sh [--dry-run] [--all]
 | `15` | 助手编译或运行失败 | 执行 `xcode-select --install` 后重跑 `bash install.sh` |
 | `16` | 对话提前停顿无 `DONE` | 先读已生成的 `result.md`，拿到 `conv_id` 后用 `--conv-id` 追问续做 |
 | `17` | 等待人工确认超时 | 检查对应 Gemini App 对话是否存在未自动放行的确认卡片 |
+| `18` | 目标会话不可用 / 槽位忙碌 | `followup` 命中已退休/超轮数/运行中会话，或 `pool-release` 目标正被活 PID 占用 |
 | `124` | 总超时 | 调大 `--timeout`，或读 `result.md` 后用 `--conv-id` 续跑 |
 | `130` | 中断退出 | 收到 `SIGINT` / `SIGTERM` |
 
@@ -68,15 +70,18 @@ bash uninstall.sh [--dry-run] [--all]
 
 1. **`dispatch`**
    - 必填：`dir`（目标项目绝对路径）、`brief_text`（任务书正文）
-   - 可选：`timeout` / `timeout_min`（后台总超时，分钟，默认 `15`；`timeout_min` 优先）、`model`（指定模型名称，如 `Neon` / `Hydrogen`）、`background`（布尔值，设为 `true` 在 2.5s 快速健康探测后直接返回 `running`）、`wait_seconds`（同步等待上限，默认 `145` 秒、上限 `165` 秒；超时不杀进程，平滑转为 `running` 避免客户端 3 分钟 RPC 超时）
-   - 返回 JSON 文本：完成时 `{ "status": "done", "task_id": "...", "result_path": "...", "conv_id": "...", "result": "..." }`；仍在运行返回 `{ "status": "running", "pid": ..., "task_id": "...", "conv_id": "...", "result_path": "...", "log_path": "..." }`
+   - 可选：`timeout` / `timeout_min`（后台总超时，分钟，默认 `15`；`timeout_min` 优先）、`model`（指定模型名称，如 `Neon` / `Hydrogen`）、`slot_key`（会话专属槽键，推荐两段 `<session>:plan` / `<session>:diff` 或多任务三级 `<session>:<lane>:<task>`；同键复用隔离，跨目录冲突即退码 `2`）、`allow_folder_menu`（严格布尔值，默认 `false` 零弹窗；显式传 `true` 允许空池时弹窗建槽）、`background`（布尔值，设为 `true` 在 2.5s 快速健康探测后直接返回 `running`）、`wait_seconds`（同步等待上限，默认 `145` 秒、上限 `165` 秒；超时不杀进程，平滑转为 `running` 避免客户端 3 分钟 RPC 超时）
+   - 返回 JSON 文本：完成时 `{ "status": "done", "task_id": "...", "result_path": "...", "conv_id": "...", "slot_key": "...", "result": "..." }`；仍在运行返回 `{ "status": "running", "pid": ..., "task_id": "...", "conv_id": "...", "slot_key": "...", "result_path": "...", "log_path": "..." }`
 2. **`followup`**
    - 必填：`conv_id`（已有对话 ID）、`dir`（项目绝对路径）、`text`（追问内容）
-   - 可选：`timeout` / `timeout_min`、`model`、`background`、`wait_seconds`（含义同 `dispatch`）
+   - 可选：`timeout` / `timeout_min`、`model`、`background`、`wait_seconds`（含义同 `dispatch`；自动继承原 `slot_key` 并续期 TTL，超轮数且未写 `DONE` 时在抢救窗口内宽限 `+2` 轮）
    - 返回结构同 `dispatch`
 3. **`status`**
-   - 可选：`all`（布尔值，默认 `false`）、`task_id`（指定任务 ID 或 PID，返回该任务结构化状态与最新 `result.md` 正文）
+   - 可选：`all`（布尔值，默认 `false`）、`task_id`（指定任务 ID 或 PID，返回该任务结构化状态含 `slot_key` 与最新 `result.md` 正文）
    - 说明：`mcp_server.py` 对 `tools/call` 采用并发工作线程分发，长时 `dispatch` / `followup` 等待期间同一 stdio 连接上的 `status` 与 `ping` 立即响应不阻塞。
+4. **`release_slot`**
+   - 可选：`action`（`"release"` 默认归还共享池，脏或超限自动升格为 `"retire"`；`"retire"` 摘池写入墓碑防侧栏复活）、`slot_key`、`conv_id`（`slot_key` 与 `conv_id` 至少传其一，双传则校验一致）
+   - 返回：`pool-release --json` 原样结构化 JSON（含 `ok`、`code`、`reason`、`effective_action`、`slot_key`、`conv_id`、`busy_pid` 及当前生效阈值；幂等命中已退休墓碑时回填 `retired_ts` 与 `previous_reason`；活 PID 占用返回 `isError: true`、`code: 18`）。
 
 ---
 
@@ -95,6 +100,11 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC` | `25` | `prepare-pool` 建槽后等待初始化回复完成并进入空闲状态的最大秒数 |
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | 派发遇 `pool_all_busy` 时的最大重试次数，超限即快速退出 `13` |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |
+| `GEMINI_APP_RUN_MAX_TURNS_PER_CONV` | `12` | 单槽默认轮数上限（`0` 表示禁用，非零最小 `1`）；达限且已完成释放时自动摘池记入 `retired` 墓碑 |
+| `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` | `3` | 单挂载目录共享空闲槽保留上限（桶 A，不统计未过期专属槽、活 `busy`、保留期与抢救窗槽）；高并发可调大并配合 `prepare-pool --count` 扩槽 |
+| `GEMINI_APP_RUN_MAX_DEDICATED_IDLE_PER_MOUNT` | `16` | 单挂载目录专属空闲槽独立保留上限（桶 B，最小 `1`），与共享空闲池物理隔离互不挤压 |
+| `GEMINI_APP_RUN_SLOT_TTL_SEC` | `86400` | 专属槽空闲绑定 TTL（秒，默认 24 小时，最小 `0.1`）；到期健康且未达限回共享池，脏或达限直迁 `retired` |
+| `GEMINI_APP_RUN_SALVAGE_WINDOW_SEC` | `1800` | 达轮数上限但未写 `DONE` 或异常强杀时的非滑动 `followup` 抢救窗口（秒，默认 30 分钟，宽限 `+2` 轮） |
 | `GEMINI_APP_RUN_ALLOW_OPEN_PANEL` | `0` | 设为 `1` 允许未连目录时回退系统文件选择框 |
 | `GEMINI_APP_DC_PORT` | `18765` | 可选 `desktop-commander` HTTP 网关监听端口 |
 | `GEMINIDOCK_COLAB_CLI_BIN` | `~/.local/share/geminidock/colab-mcp/.cli-venv/bin/colab` | 覆盖 `colab_mcp_bridge.py` 调用的官方无头 `google-colab-cli` 路径 |

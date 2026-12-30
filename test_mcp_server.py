@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import mcp_server
 
@@ -26,12 +27,30 @@ args = sys.argv[1:]
 if args and args[0] == "status":
     print("mock status ok")
     sys.exit(0)
+if args and args[0] == "pool-release":
+    kv = {}
+    for a in args[1:]:
+        if a.startswith("--") and "=" in a:
+            k, v = a[2:].split("=", 1)
+            kv[k] = v
+    act = kv.get("action", "release")
+    sk = kv.get("slot-key", "")
+    cid = kv.get("conv-id", "")
+    if sk == "busy:slot":
+        print(json.dumps({"ok": False, "code": 18, "reason": "slot_busy", "action": act, "effective_action": "rejected_busy", "slot_key": sk, "conv_id": cid or "c_busy", "busy_pid": 99999}, ensure_ascii=False))
+        sys.exit(18)
+    if sk == "bad:mismatch":
+        print(json.dumps({"ok": False, "code": 2, "reason": "mismatch", "action": act, "effective_action": "rejected_mismatch", "slot_key": sk, "conv_id": cid, "busy_pid": 0}, ensure_ascii=False))
+        sys.exit(2)
+    print(json.dumps({"ok": True, "code": 0, "reason": "manual_retire" if act == "retire" else "released_to_shared", "action": act, "effective_action": "retired" if act == "retire" else "released", "slot_key": sk, "conv_id": cid, "busy_pid": 0}, ensure_ascii=False))
+    sys.exit(0)
 
 def arg_val(flag, default=""):
-    if flag in args:
-        idx = args.index(flag)
-        if idx + 1 < len(args):
-            return args[idx + 1]
+    for i, a in enumerate(args):
+        if a.startswith(flag + "="):
+            return a.split("=", 1)[1]
+        if a == flag and i + 1 < len(args):
+            return args[i + 1]
     return default
 
 brief_path = arg_val("--brief")
@@ -45,6 +64,8 @@ if "FAIL_FAST" in brief_text:
 
 model_val = arg_val("--model")
 timeout_val = arg_val("--timeout")
+slot_key_val = arg_val("--slot-key")
+allow_menu_val = "--allow-folder-menu" in args
 
 task_id = f"T-{os.getpid()}"
 task_path = state_dir / "tasks" / f"{task_id}-{os.getpid()}.json"
@@ -53,6 +74,7 @@ meta = {
     "pid": os.getpid(),
     "status": "running",
     "conv_id": "conv.mock.123",
+    "slot_key": slot_key_val,
     "dir": os.environ["TEST_WORK_DIR"],
     "result_path": str(res_file),
     "model_tier": model_val,
@@ -67,7 +89,7 @@ if "SLOW" in brief_text:
 if "NOISY_STDERR" in brief_text:
     sys.stderr.write("[gemini-app-run] 模拟尾部 stderr 日志\\n")
 
-res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
+res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\nslot_key={slot_key_val}\\nallow_menu={allow_menu_val}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
 meta["status"] = "done"
 task_path.write_text(json.dumps(meta), encoding="utf-8")
 print(str(res_file))
@@ -108,10 +130,66 @@ class McpServerTests(unittest.TestCase):
     def test_tools_list_schema(self) -> None:
         resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = {t["name"]: set(t["inputSchema"]["properties"].keys()) for t in resp["result"]["tools"]}
-        self.assertEqual(set(tools.keys()), {"dispatch", "followup", "status"})
-        self.assertTrue({"dir", "brief_text", "timeout", "timeout_min", "model", "background", "wait_seconds"}.issubset(tools["dispatch"]))
+        self.assertEqual(set(tools.keys()), {"dispatch", "followup", "status", "release_slot"})
+        self.assertTrue({"dir", "brief_text", "timeout", "timeout_min", "model", "slot_key", "allow_folder_menu", "background", "wait_seconds"}.issubset(tools["dispatch"]))
         self.assertTrue({"conv_id", "dir", "text", "timeout", "timeout_min", "model", "background", "wait_seconds"}.issubset(tools["followup"]))
         self.assertTrue({"all", "task_id"}.issubset(tools["status"]))
+        self.assertTrue({"action", "slot_key", "conv_id"}.issubset(tools["release_slot"]))
+
+    def test_mcp_server_line_count_under_hard_cap(self) -> None:
+        lines = Path(mcp_server.__file__).read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(len(lines), 598, f"mcp_server.py 行数超硬限 598：{len(lines)}")
+
+    def test_dispatch_slot_key_and_allow_folder_menu_validation(self) -> None:
+        ok_resp = mcp_server.handle_request({
+            "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+            "params": {"name": "dispatch", "arguments": {"dir": str(self.tmp), "brief_text": "FAST_TASK", "slot_key": "sess1:plan", "allow_folder_menu": True, "wait_seconds": 5}},
+        })
+        data = json.loads(ok_resp["result"]["content"][0]["text"])
+        self.assertEqual(data["status"], "done")
+        self.assertEqual(data["slot_key"], "sess1:plan")
+        self.assertIn("slot_key=sess1:plan", data["result"])
+        self.assertIn("allow_menu=True", data["result"])
+        # 非法 allow_folder_menu（字符串/数字）与非法 slot_key 必须返回 -32602
+        for bad_args in (
+            {"dir": str(self.tmp), "brief_text": "X", "allow_folder_menu": "false"},
+            {"dir": str(self.tmp), "brief_text": "X", "allow_folder_menu": 1},
+            {"dir": str(self.tmp), "brief_text": "X", "slot_key": ""},
+            {"dir": str(self.tmp), "brief_text": "X", "slot_key": "-bad"},
+            {"dir": str(self.tmp), "brief_text": "X", "slot_key": "a..b"},
+        ):
+            bad = mcp_server.handle_request({"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {"name": "dispatch", "arguments": bad_args}})
+            self.assertEqual(bad["error"]["code"], -32602, (bad_args, bad))
+
+    def test_release_slot_passthrough_exit_codes_0_2_18(self) -> None:
+        r0 = mcp_server.handle_request({"jsonrpc": "2.0", "id": 40, "method": "tools/call", "params": {"name": "release_slot", "arguments": {"action": "retire", "slot_key": "s1:plan"}}})
+        self.assertFalse(r0["result"].get("isError"), r0)
+        d0 = json.loads(r0["result"]["content"][0]["text"])
+        self.assertTrue(d0["ok"])
+        self.assertEqual(d0["effective_action"], "retired")
+
+        r2 = mcp_server.handle_request({"jsonrpc": "2.0", "id": 41, "method": "tools/call", "params": {"name": "release_slot", "arguments": {"action": "release", "slot_key": "bad:mismatch", "conv_id": "c_1"}}})
+        self.assertTrue(r2["result"].get("isError"), r2)
+        d2 = json.loads(r2["result"]["content"][0]["text"])
+        self.assertEqual(d2["code"], 2)
+        self.assertEqual(d2["reason"], "mismatch")
+
+        r18 = mcp_server.handle_request({"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {"name": "release_slot", "arguments": {"action": "retire", "slot_key": "busy:slot"}}})
+        self.assertTrue(r18["result"].get("isError"), r18)
+        d18 = json.loads(r18["result"]["content"][0]["text"])
+        self.assertEqual(d18["code"], 18)
+        self.assertEqual(d18["reason"], "slot_busy")
+        self.assertEqual(d18["busy_pid"], 99999)
+
+        bad = mcp_server.handle_request({"jsonrpc": "2.0", "id": 43, "method": "tools/call", "params": {"name": "release_slot", "arguments": {"action": "release"}}})
+        self.assertEqual(bad["error"]["code"], -32602, bad)
+
+        with mock.patch.object(mcp_server.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["gemini-app-run"], timeout=15)) as m_run:
+            rt = mcp_server.handle_request({"jsonrpc": "2.0", "id": 44, "method": "tools/call", "params": {"name": "release_slot", "arguments": {"action": "retire", "slot_key": "s1:hang"}}})
+        self.assertEqual(m_run.call_args.kwargs.get("timeout"), 15)
+        self.assertTrue(rt["result"].get("isError"), rt)
+        dt = json.loads(rt["result"]["content"][0]["text"])
+        self.assertEqual((dt["ok"], dt["code"], dt["reason"], dt["slot_key"]), (False, 124, "timeout", "s1:hang"))
 
     def test_sync_fast_task_returns_done(self) -> None:
         res = mcp_server._run_dispatch(str(self.tmp), "FAST_TASK", 5, wait_seconds=5)

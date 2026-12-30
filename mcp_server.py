@@ -15,6 +15,9 @@ import uuid
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from pool_slots import validate_conv_id, validate_release_args, validate_slot_key
 _DEFAULT_BIN = SCRIPT_DIR / "gemini-app-run"
 CLI_BIN = Path(
     os.environ.get("GEMINI_APP_RUN_BIN")
@@ -92,24 +95,12 @@ TOOLS = [
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "brief_text": {"type": "string", "description": "任务书正文内容"},
                 "timeout": {"type": "number", "description": "后台任务自身总超时（分钟），默认 15", "default": 15},
-                "timeout_min": {
-                    "type": "number",
-                    "description": "可选：显式指定分钟单位的后台总超时（优先于 timeout，规避部分客户端将 timeout 按毫秒解释）",
-                },
-                "model": {
-                    "type": "string",
-                    "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
-                },
-                "background": {
-                    "type": "boolean",
-                    "description": "是否异步后台派发（仅短检不阻塞），默认 false",
-                    "default": False,
-                },
-                "wait_seconds": {
-                    "type": "number",
-                    "description": "同步模式下 MCP 最多等待秒数（默认 145，上限 165；超时不杀任务，转为返回 running）",
-                    "default": 145,
-                },
+                "timeout_min": {"type": "number", "description": "可选：显式指定分钟单位的后台总超时（优先于 timeout）"},
+                "model": {"type": "string", "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）"},
+                "background": {"type": "boolean", "description": "是否异步后台派发（仅短检不阻塞），默认 false", "default": False},
+                "wait_seconds": {"type": "number", "description": "同步模式下 MCP 最多等待秒数（默认 145，上限 165）", "default": 145},
+                "slot_key": {"type": "string", "description": "可选：会话专属槽键（如 <session>:plan 或 <session>:diff:<task>），跨目录冲突即拒"},
+                "allow_folder_menu": {"type": "boolean", "description": "可选：无空闲复用槽时是否允许弹窗建槽（严格布尔，默认 false 零弹窗）", "default": False},
             },
             "required": ["dir", "brief_text"],
         },
@@ -127,24 +118,10 @@ TOOLS = [
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "text": {"type": "string", "description": "追问内容"},
                 "timeout": {"type": "number", "description": "后台任务自身总超时（分钟），默认 15", "default": 15},
-                "timeout_min": {
-                    "type": "number",
-                    "description": "可选：显式指定分钟单位的后台总超时（优先于 timeout）",
-                },
-                "model": {
-                    "type": "string",
-                    "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
-                },
-                "background": {
-                    "type": "boolean",
-                    "description": "是否异步后台派发（仅短检不阻塞），默认 false",
-                    "default": False,
-                },
-                "wait_seconds": {
-                    "type": "number",
-                    "description": "同步模式下 MCP 最多等待秒数（默认 145，上限 165；超时不杀任务，转为返回 running）",
-                    "default": 145,
-                },
+                "timeout_min": {"type": "number", "description": "可选：显式指定分钟单位的后台总超时（优先于 timeout）"},
+                "model": {"type": "string", "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）"},
+                "background": {"type": "boolean", "description": "是否异步后台派发（仅短检不阻塞），默认 false", "default": False},
+                "wait_seconds": {"type": "number", "description": "同步模式下 MCP 最多等待秒数（默认 145，上限 165）", "default": 145},
             },
             "required": ["conv_id", "dir", "text"],
         },
@@ -157,6 +134,18 @@ TOOLS = [
             "properties": {
                 "all": {"type": "boolean", "description": "是否包含全部历史任务（未传 task_id 时生效）", "default": False},
                 "task_id": {"type": "string", "description": "可选，指定任务 ID（如 20261214-120416）或 PID 查询单任务详情与 result.md"},
+            },
+        },
+    },
+    {
+        "name": "release_slot",
+        "description": "释放或摘池（retire）指定 slot_key / conv_id 槽位；仅持 pool.lock 毫秒级返回结构化 JSON。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["release", "retire"], "description": "release 归还共享池（脏/超限自动升 retire），retire 摘池记入墓碑", "default": "release"},
+                "slot_key": {"type": "string", "description": "可选：目标专属槽键（与 conv_id 至少传其一）"},
+                "conv_id": {"type": "string", "description": "可选：目标会话 ID（与 slot_key 至少传其一，双传须一致）"},
             },
         },
     },
@@ -254,7 +243,16 @@ def _require_str_arg(args: dict, key: str) -> str:
     return val
 
 
-def _build_running_payload(pid: int, task_meta: dict, conv_id: str, log_path: Path, reason: str) -> dict:
+def _parse_strict_bool(args: dict, key: str, default: bool = False) -> bool:
+    val = args.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, bool):
+        raise ValueError(f"{key} 必须为布尔值（true/false），禁止传入 {val!r}")
+    return val
+
+
+def _build_running_payload(pid: int, task_meta: dict, conv_id: str, log_path: Path, reason: str, slot_key: str = "") -> dict:
     found_cid = conv_id or str(task_meta.get("conv_id") or "")
     result_path = str(task_meta.get("result_path") or "")
     return {
@@ -262,6 +260,7 @@ def _build_running_payload(pid: int, task_meta: dict, conv_id: str, log_path: Pa
         "pid": pid,
         "task_id": str(task_meta.get("task_id") or ""),
         "conv_id": found_cid,
+        "slot_key": slot_key or str(task_meta.get("slot_key") or ""),
         "result_path": result_path,
         "log_path": str(log_path),
         "message": reason,
@@ -269,13 +268,9 @@ def _build_running_payload(pid: int, task_meta: dict, conv_id: str, log_path: Pa
 
 
 def _run_dispatch(
-    project_dir: str,
-    brief_text: str,
-    timeout: float,
-    conv_id: str = "",
-    background: bool = False,
-    wait_seconds: float = DEFAULT_WAIT_SECONDS,
-    model: str = "",
+    project_dir: str, brief_text: str, timeout: float, conv_id: str = "",
+    background: bool = False, wait_seconds: float = DEFAULT_WAIT_SECONDS, model: str = "",
+    slot_key: str = "", allow_folder_menu: bool = False,
 ) -> dict:
     briefs_dir = STATE_DIR / "mcp-briefs"
     logs_dir = STATE_DIR / "mcp-logs"
@@ -292,7 +287,11 @@ def _run_dispatch(
 
     cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", str(brief_path), "--timeout", str(timeout)]
     if conv_id:
-        cmd.extend(["--conv-id", conv_id])
+        cmd.append(f"--conv-id={conv_id}")
+    if slot_key:
+        cmd.append(f"--slot-key={slot_key}")
+    if allow_folder_menu:
+        cmd.append("--allow-folder-menu")
     if (model or "").strip():
         cmd.extend(["--model", model.strip()])
 
@@ -347,7 +346,7 @@ def _run_dispatch(
             if background
             else f"已等待 {effective_wait:.0f}s 任务仍在后台运行（已避免触发 3 分钟 MCP 超时），请勿重派；稍后调用 status(task_id=...) 查看进度。"
         )
-        payload = _build_running_payload(proc.pid, task_meta, conv_id, log_path, reason)
+        payload = _build_running_payload(proc.pid, task_meta, conv_id, log_path, reason, slot_key=slot_key)
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
     # 进程已结束：清理临时 brief 与 stdout 暂存并读取结果
@@ -379,6 +378,7 @@ def _run_dispatch(
         "task_id": str(task_meta.get("task_id") or ""),
         "result_path": result_path,
         "conv_id": found_cid,
+        "slot_key": slot_key or str(task_meta.get("slot_key") or ""),
         "result": result_text,
     }
     if task_meta.get("model_tier"):
@@ -433,6 +433,7 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
             "task_id": str(meta.get("task_id") or tid),
             "status": status_val,
             "conv_id": meta.get("conv_id") or "",
+            "slot_key": str(meta.get("slot_key") or ""),
             "dir": meta.get("dir") or "",
             "pid": meta.get("pid"),
             "elapsed_sec": meta.get("elapsed_sec"),
@@ -454,6 +455,21 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
         "isError": proc.returncode != 0,
         "content": [{"type": "text", "text": text or f"exit {proc.returncode}"}],
     }
+
+
+def _run_release_slot(action: str, slot_key: str = "", conv_id: str = "") -> dict:
+    cmd = [str(CLI_BIN), "pool-release", f"--action={action}", "--json"]
+    if slot_key:
+        cmd.append(f"--slot-key={slot_key}")
+    if conv_id:
+        cmd.append(f"--conv-id={conv_id}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env(), timeout=15)
+    except subprocess.TimeoutExpired:
+        payload = {"ok": False, "code": 124, "reason": "timeout", "action": action, "slot_key": slot_key, "conv_id": conv_id, "error": "pool-release timed out after 15s"}
+        return {"isError": True, "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
+    text = (proc.stdout or proc.stderr or "").strip()
+    return {"isError": proc.returncode != 0, "content": [{"type": "text", "text": text or json.dumps({"ok": False, "code": proc.returncode}, ensure_ascii=False)}]}
 
 
 def handle_request(req: dict) -> dict | None:
@@ -490,28 +506,23 @@ def handle_request(req: dict) -> dict | None:
         try:
             if name == "dispatch":
                 res = _run_dispatch(
-                    _require_str_arg(args, "dir"),
-                    _require_str_arg(args, "brief_text"),
-                    _resolve_timeout_minutes(args),
-                    background=bool(args.get("background", False)),
-                    wait_seconds=_resolve_wait_seconds(args),
-                    model=str(args.get("model") or ""),
+                    _require_str_arg(args, "dir"), _require_str_arg(args, "brief_text"), _resolve_timeout_minutes(args),
+                    background=bool(args.get("background", False)), wait_seconds=_resolve_wait_seconds(args),
+                    model=str(args.get("model") or ""), slot_key=validate_slot_key(args.get("slot_key")),
+                    allow_folder_menu=_parse_strict_bool(args, "allow_folder_menu", False),
                 )
             elif name == "followup":
                 res = _run_dispatch(
-                    _require_str_arg(args, "dir"),
-                    _require_str_arg(args, "text"),
-                    _resolve_timeout_minutes(args),
-                    conv_id=_require_str_arg(args, "conv_id"),
-                    background=bool(args.get("background", False)),
-                    wait_seconds=_resolve_wait_seconds(args),
+                    _require_str_arg(args, "dir"), _require_str_arg(args, "text"), _resolve_timeout_minutes(args),
+                    conv_id=validate_conv_id(_require_str_arg(args, "conv_id")),
+                    background=bool(args.get("background", False)), wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
                 )
             elif name == "status":
-                res = _run_status(
-                    bool(args.get("all", False)),
-                    task_id=str(args.get("task_id") or ""),
-                )
+                res = _run_status(bool(args.get("all", False)), task_id=str(args.get("task_id") or ""))
+            elif name == "release_slot":
+                act, sk, cid = validate_release_args(args.get("action"), args.get("slot_key"), args.get("conv_id"))
+                res = _run_release_slot(act, slot_key=sk, conv_id=cid)
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
         except (TypeError, ValueError) as exc:

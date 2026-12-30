@@ -115,6 +115,7 @@ fi
 # 2. 复制核心文件与脚本到 $INSTALL_DIR
 FILES_TO_COPY=(
   "gemini-app-run"
+  "pool_slots.py"
   "ax_helper.swift"
   "run_status.py"
   "mcp_server.py"

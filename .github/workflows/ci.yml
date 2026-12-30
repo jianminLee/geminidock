@@ -48,7 +48,7 @@ jobs:
           p = subprocess.run([sys.executable, "mcp_server.py"], input="\n".join(json.dumps(r) for r in reqs) + "\n", text=True, capture_output=True, timeout=15)
           assert p.returncode == 0, p.stderr
           resps = [json.loads(l) for l in p.stdout.strip().splitlines()]
-          assert [t["name"] for t in resps[1]["result"]["tools"]] == ["dispatch", "followup", "status"]
+          assert [t["name"] for t in resps[1]["result"]["tools"]] == ["dispatch", "followup", "status", "release_slot"]
           print("MCP stdio handshake on stock Python OK")
           PY
 
@@ -66,5 +66,5 @@ jobs:
 
       - name: Run unit test suite
         run: |
-          /usr/bin/python3 -m unittest test_colab_mcp_bridge.py
-          python3 -m unittest test_gemini_app_run.py test_mcp_server.py
+          /usr/bin/python3 -m unittest test_colab_mcp_bridge.py tests/test_pool_slots.py
+          python3 -m unittest test_gemini_app_run.py test_mcp_server.py tests/test_pool_slots.py
